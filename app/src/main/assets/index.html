@@ -2410,8 +2410,14 @@ function markLive() {
     try {
       var AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
-      try { audioCtx = new AC({ latencyHint: 'interactive' }); }
-      catch (err) { audioCtx = new AC(); }
+      // Match the AAC stream rate (48 kHz) so WebAudio does not resample every
+      // 1024-sample buffer independently (which adds boundary artifacts/level
+      // wobble on 44.1 kHz devices). Chrome resamples the whole context once.
+      try { audioCtx = new AC({ latencyHint: 'interactive', sampleRate: 48000 }); }
+      catch (err0) {
+        try { audioCtx = new AC({ latencyHint: 'interactive' }); }
+        catch (err) { audioCtx = new AC(); }
+      }
     } catch (err) { audioCtx = null; }
     return audioCtx;
   }
@@ -2435,8 +2441,22 @@ function markLive() {
   window.addEventListener('keydown', onAudioGesture, true);
   window.addEventListener('touchstart', onAudioGesture, true);
 
-  var AUDIO_BASE_LEAD = 0.06;   // schedule lead ahead of AudioContext.currentTime
-  var AUDIO_MAX_AHEAD = 0.55;   // backlog beyond this fast-forwards to live
+  // Adaptive jitter cushion (seconds of already-scheduled audio):
+  //  - absorbs main-thread stalls (video decode / paint / WS bursts) without
+  //    dropouts; after a stall that actually runs dry, the target cushion is
+  //    raised (+60 ms, capped at 0.34 s) and decays back slowly when stable;
+  //  - gentle continuous rate steering (<= 3 %) pulls back toward the target,
+  //    so pitch never jumps and the volume never pumps (no 1.04/1.08 toggling);
+  //  - only a large backlog (target + 0.35 s after a long stall) sheds newly
+  //    arrived frames; every scheduled buffer always plays to its natural end
+  //    (never stopped mid-sample), so there are no fades or clicks;
+  //  - buffers are scheduled in 48 kHz context time (same as the AAC stream),
+  //    so WebAudio does not resample each buffer independently.
+  var AUDIO_BASE_LEAD = 0.10;
+  var AUDIO_TARGET_INIT = 0.16;
+  var AUDIO_TARGET_MIN = 0.14;
+  var AUDIO_TARGET_MAX = 0.34;
+  var AUDIO_LOW_AHEAD = 0.06;
 
   function onDecodedAudio(sink, ad) {
     if (sink.closed) { try { ad.close(); } catch (err) {} return; }
@@ -2454,44 +2474,45 @@ function markLive() {
       }
       var now = ctx.currentTime;
       var dur = frames / sr;
-      // Prune finished source nodes (they are only kept so a big backlog can
-      // be fast-forwarded cleanly).
-      if (sink.nodes.length > 48) {
-        var alive = [];
-        for (var ni = 0; ni < sink.nodes.length; ni++) {
-          if (sink.nodes[ni].end > now - 0.05) alive.push(sink.nodes[ni]);
-        }
-        sink.nodes = alive;
-      }
+      var target = sink.target || AUDIO_TARGET_INIT;
       var ahead = sink.nextTime ? (sink.nextTime - now) : -1;
-      if (ahead < -0.015) {
-        // First frame, or playback ran dry while waiting for packets (stall /
-        // main-thread jank). Start this frame fresh a little ahead of now;
-        // every delivered frame still plays from its own first sample.
-        if (sink.nextTime) sink.underruns++;
+      if (ahead < -0.002) {
+        // First frame, or the cushion ran dry (main-thread stall / jank):
+        // restart with a fresh cushion. Each such event also raises the target
+        // cushion (adaptively, up to AUDIO_TARGET_MAX) so that a machine that
+        // janks regularly stops producing dropouts after the first one.
+        if (sink.nextTime) {
+          sink.underruns++;
+          sink.target = Math.min(AUDIO_TARGET_MAX, target + 0.06);
+          sink.stableMs = 0;
+        }
         sink.nextTime = now + AUDIO_BASE_LEAD;
         ahead = AUDIO_BASE_LEAD;
-      } else if (ahead > AUDIO_MAX_AHEAD) {
-        // A large backlog arrived at once (e.g. TCP recovering from a stall).
-        // Fast-forward to live: stop the not-yet-heard scheduled tail instead
-        // of overlapping or letting latency keep growing.
-        for (var li = 0; li < sink.nodes.length; li++) {
-          var ent = sink.nodes[li];
-          if (ent.end > now + 0.02) {
-            try { ent.node.onended = null; ent.node.stop(now + 0.012); } catch (eStop) {}
+        sink.shedding = false;
+      } else if (sink.frames > 0) {
+        sink.stableMs += dur * 1000;
+        if (sink.stableMs > 15000) {
+          sink.stableMs = 0;
+          if (sink.target > AUDIO_TARGET_MIN) {
+            sink.target = Math.max(AUDIO_TARGET_MIN, sink.target - 0.02);
           }
         }
-        sink.nodes = [];
-        sink.skipped++;
-        sink.nextTime = now + AUDIO_BASE_LEAD;
-        ahead = AUDIO_BASE_LEAD;
       }
-      // Small residual backlog (e.g. a short burst received after a stall):
-      // gently speed playback up (<=8%) so audio settles back near the video
-      // instead of staying permanently behind. No samples are skipped.
+      target = sink.target || AUDIO_TARGET_INIT;
+      if (ahead > target + 0.35) sink.shedding = true;
+      if (sink.shedding) {
+        // Huge backlog (e.g. burst after a long network stall): let the queued
+        // audio drain to live instead of building latency; skip whole incoming
+        // frames only, never touch what is already playing.
+        if (ahead > target + 0.15) { sink.shed++; return; }
+        sink.shedding = false;
+      }
       var rate = 1.0;
-      if (ahead > 0.34) rate = 1.08;
-      else if (ahead > 0.22) rate = 1.04;
+      if (ahead > target + 0.03) {
+        rate = 1.0 + Math.min(0.03, (ahead - target) * 0.08);
+      } else if (ahead < AUDIO_LOW_AHEAD) {
+        rate = 1.0 - Math.min(0.03, (AUDIO_LOW_AHEAD - ahead) * 0.30 + 0.004);
+      }
       var buf = ctx.createBuffer(chs, frames, sr);
       var fmt = ad.format;
       if (fmt === 'f32-planar') {
@@ -2518,17 +2539,19 @@ function markLive() {
       }
       var src = ctx.createBufferSource();
       src.buffer = buf;
-      if (rate !== 1.0) {
+      if (Math.abs(rate - 1.0) > 0.0005) {
         try { src.playbackRate.value = rate; } catch (eRate) {}
       }
       src.connect(ctx.destination);
-      var startAt = sink.nextTime;
+      // Never schedule in the past (WebAudio would start immediately and
+      // leave a hole before it): clamp to now + 1 ms.
+      var startAt = Math.max(now + 0.001, sink.nextTime);
       src.start(startAt);
       var played = dur / rate;
       sink.nextTime = startAt + played;
-      sink.nodes.push({ node: src, end: sink.nextTime });
       sink.frames++;
       sink.playedMs += played * 1000;
+      sink.rate = rate;
     } catch (err) {
       sink.errors++;
       sink.lastErr = String(err && err.message ? err.message : err);
@@ -2544,7 +2567,8 @@ function markLive() {
     var sink = {
       kind: 'webaudio', sig: sig, closed: false, ctx: ctx, decoder: null,
       frames: 0, dropped: 0, errors: 0, playedMs: 0, nextTime: 0, lastErr: '',
-      nodes: [], underruns: 0, skipped: 0
+      underruns: 0, shed: 0, shedding: false, rate: 1.0,
+      target: 0.16, stableMs: 0
     };
     try {
       sink.decoder = new AudioDecoder({
@@ -2658,12 +2682,6 @@ function markLive() {
     audioPlayer = null;
     if (ap) {
       ap.closed = true;
-      if (ap.nodes) {
-        for (var ni = 0; ni < ap.nodes.length; ni++) {
-          try { ap.nodes[ni].node.onended = null; ap.nodes[ni].node.stop(); } catch (err0) {}
-        }
-        ap.nodes = [];
-      }
       try { if (ap.decoder) ap.decoder.close(); } catch (err) {}
       try { if (ap.timer) clearInterval(ap.timer); } catch (err) {}
       try { if (ap.url) URL.revokeObjectURL(ap.url); } catch (err) {}
@@ -2733,18 +2751,16 @@ function markLive() {
         var end = b.end(b.length - 1);
         var ct = mseAudioEl.currentTime;
         var lag = end - ct;
-        if (ct < b.start(0) - 0.02 || lag > 0.35) {
-          mseAudioEl.currentTime = Math.max(b.start(0), end - 0.03);
+        // Keep MSE playback smooth: only hard-seek after a big stall, and use
+        // small continuous rate trim (<= 4 %) instead of jumping 1.2x.
+        if (ct < b.start(0) - 0.02 || lag > 0.9) {
+          mseAudioEl.currentTime = Math.max(b.start(0), end - 0.06);
           return;
         }
         var rate = 1.0;
-        if (lag > 0.22) rate = 1.2;
-        else if (lag > 0.12) rate = 1.08;
-        if (msePlayer && msePlayer.live && videoEl.buffered.length > 0) {
-          var diff = end - videoEl.buffered.end(videoEl.buffered.length - 1);
-          if (diff > 0.12) rate = Math.max(rate, 1.12);
-          else if (diff < -0.12) rate = Math.min(rate, 0.92);
-        }
+        if (lag > 0.45) rate = 1.04;
+        else if (lag > 0.30) rate = 1.02;
+        else if (lag < 0.10 && ct > start + 0.2) rate = 0.98;
         mseAudioEl.playbackRate = rate;
         if (mseAudioEl.paused) {
           resumeMseAudio();
@@ -2900,7 +2916,9 @@ function markLive() {
       lastErr: ap ? (ap.lastErr || '') : '',
       aheadMs: (ap && ap.kind === 'webaudio' && audioCtx) ? Math.round((ap.nextTime - audioCtx.currentTime) * 1000) : 0,
       underruns: ap ? (ap.underruns || 0) : 0,
-      skipped: ap ? (ap.skipped || 0) : 0
+      shed: ap ? (ap.shed || 0) : 0,
+      rate: ap && ap.rate ? Math.round(ap.rate * 1000) / 1000 : 1,
+      targetMs: ap && ap.target ? Math.round(ap.target * 1000) : 160
     };
     if (ap && ap.kind === 'mse') {
       var ct = 0, end = 0;
