@@ -2037,6 +2037,19 @@ public class CastService extends Service {
                 }
                 return;
             }
+            if (client != null && client.isAudioOnly()) {
+                // Dedicated audio socket of the browser page: no video config,
+                // no encoder start; just replay the cached AAC config.
+                captureHandler.post(() -> {
+                    byte[] cfg = lastAudioConfigPacket;
+                    if (cfg == null || "phone".equals(audioRoute)) return;
+                    try {
+                        if (client.isOpen()) client.sendBinary(cfg);
+                    } catch (Throwable ignored) {
+                    }
+                });
+                return;
+            }
             captureHandler.post(() -> startEncoderPipeline(codec, client));
             if (!scrcpyMode) captureHandler.post(CastService.this::startProjectionAudio);
             // Replay the cached audio config: a client joining an already running

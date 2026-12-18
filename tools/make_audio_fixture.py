@@ -52,9 +52,15 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         aac = os.path.join(td, "tone.aac")
+        pattern = sys.argv[3] if len(sys.argv) > 3 else "tone"
+        if pattern == "gap":
+            # 3.5 s silence, 2 s tone, repeating (silence -> tone onset test).
+            src = ("aevalsrc=0.5*sin(2*PI*440*t)*between(mod(t\\,5.5)\\,3.5\\,5.5)"
+                   ":s=48000:d=%s" % seconds)
+        else:
+            src = "sine=frequency=440:sample_rate=48000:duration=%s" % seconds
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-               "-f", "lavfi", "-i",
-               "sine=frequency=440:sample_rate=48000:duration=%s" % seconds,
+               "-f", "lavfi", "-i", src,
                "-ac", "2", "-c:a", "aac", "-b:a", "96k", "-f", "adts", aac]
         subprocess.run(cmd, check=True)
         with open(aac, "rb") as f:

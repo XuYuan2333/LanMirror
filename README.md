@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.11.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.12.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.11.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.12.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.11.0（versionCode 43，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.12.0（versionCode 44，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.11.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.12.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,22 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.12.0：修复静音后来声音“开头断一段” + 音频独立通道
+
+### 1. 为什么静音后出声会断一段
+- 浏览器端旧逻辑在 `AudioDecoder.decodeQueueSize > 16` 时直接丢弃新到的 AAC 帧。主线程一忙（渲染视频、处理大包）或网络抖动后成批到达时，解码队列瞬间超过 16，帧被直接扔掉 → 听感上就是**少了一段声音**；静音结束、视频/音乐刚开始时最容易撞上。
+- 视频和音频共用一条 WebSocket（同一条 TCP）：手机端每秒一个的大关键帧写入时会把后面的音频包堵在 socket 里，堵得稍久服务端音频队列（上限 16 包 ≈ 341ms）就丢弃最旧的包，同样表现为**断一段**。
+
+### 2. 本次修复
+- **新增独立音频 WebSocket `/ws/audio`**：浏览器视频走 `/ws/<codec>?ll=1&audio=0`（不再带音频），音频单独走 `/ws/audio?ll=1`。音频只有 ~12 KB/s，不再排在几百 KB 的视频帧后面，彻底消除视频造成的音频阻塞与丢弃。旧版 APK / Windows 客户端不受影响（不传 `audio=0` 仍走原混合流）。
+- **浏览器端不再按解码队列长度丢帧**：实测无头 Chromium 连续喂 400 帧突发仅 1.6 秒解完，队列根本不是瓶颈；去掉丢弃后，静音→有声的起始帧完整播放、0 丢帧。
+- **重写 WebAudio 调度**：
+  - 欠载（网络断流/主线程卡顿）后从 `now + 60ms` 续播，每一帧都从自己的第一个采样开始播放，不裁剪帧内容；
+  - 积压超过 550ms（长时间断流后大批补发）时干净地跳回实时（停止尚未播的已排程节点，无重叠、无杂音）；
+  - 200–550ms 的轻微积压用 4%–8% 的柔和加速追回，不跳采样，音画不会长期错位；
+  - `__lmAudioState()` 新增 `aheadMs`、`underruns`、`skipped` 诊断字段。
+- 修复音频配置包在独立通道下的重放（`onWebSocketOpened` 对纯音频连接只补发 AAC 配置，不重启编码器）。
 
 ## v4.11.0：网页端声音、旋转画布与丢帧优化
 
@@ -356,7 +372,7 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 
 > **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.11.0 APK（后连接客户端也能收到音频编码配置）。
+发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.12.0 APK（后连接客户端也能收到音频编码配置）。
 
 - 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 声音 / 文字 / 全屏）；内置品牌应用图标
 - 电脑端声音：客户端内置 AAC 解码 + SDL 低延迟音频输出，底部“声音/静音”一键切换

@@ -1457,6 +1457,11 @@
   var multiWarned = false;
   var connectGeneration = 0;
   var wsConn = null;
+  // Dedicated audio WebSocket (only audio packets travel on it, so large video
+  // frames on the media socket can never delay/starve the audio stream).
+  var audioWs = null;
+  var audioWsGen = -1;
+  var audioWsRetryTimer = null;
   var msePlayer = null;
   var mseTimer = null;
   var codecErrors = {};
@@ -2192,6 +2197,7 @@ function markLive() {
     var player = msePlayer;
     msePlayer = null;
     if (player) teardownMsePlayer(player);
+    closeAudioSocket();
     teardownAudio();
     resetVideoElement();
   }
@@ -2429,6 +2435,9 @@ function markLive() {
   window.addEventListener('keydown', onAudioGesture, true);
   window.addEventListener('touchstart', onAudioGesture, true);
 
+  var AUDIO_BASE_LEAD = 0.06;   // schedule lead ahead of AudioContext.currentTime
+  var AUDIO_MAX_AHEAD = 0.55;   // backlog beyond this fast-forwards to live
+
   function onDecodedAudio(sink, ad) {
     if (sink.closed) { try { ad.close(); } catch (err) {} return; }
     try {
@@ -2445,9 +2454,44 @@ function markLive() {
       }
       var now = ctx.currentTime;
       var dur = frames / sr;
-      // Rebase when starting, after an underrun, or after a big stall (>450ms
-      // backlog): audio always resumes near "now + one small output lead".
-      if (sink.nextTime < now - 0.02 || sink.nextTime > now + 0.45) sink.nextTime = now + 0.045;
+      // Prune finished source nodes (they are only kept so a big backlog can
+      // be fast-forwarded cleanly).
+      if (sink.nodes.length > 48) {
+        var alive = [];
+        for (var ni = 0; ni < sink.nodes.length; ni++) {
+          if (sink.nodes[ni].end > now - 0.05) alive.push(sink.nodes[ni]);
+        }
+        sink.nodes = alive;
+      }
+      var ahead = sink.nextTime ? (sink.nextTime - now) : -1;
+      if (ahead < -0.015) {
+        // First frame, or playback ran dry while waiting for packets (stall /
+        // main-thread jank). Start this frame fresh a little ahead of now;
+        // every delivered frame still plays from its own first sample.
+        if (sink.nextTime) sink.underruns++;
+        sink.nextTime = now + AUDIO_BASE_LEAD;
+        ahead = AUDIO_BASE_LEAD;
+      } else if (ahead > AUDIO_MAX_AHEAD) {
+        // A large backlog arrived at once (e.g. TCP recovering from a stall).
+        // Fast-forward to live: stop the not-yet-heard scheduled tail instead
+        // of overlapping or letting latency keep growing.
+        for (var li = 0; li < sink.nodes.length; li++) {
+          var ent = sink.nodes[li];
+          if (ent.end > now + 0.02) {
+            try { ent.node.onended = null; ent.node.stop(now + 0.012); } catch (eStop) {}
+          }
+        }
+        sink.nodes = [];
+        sink.skipped++;
+        sink.nextTime = now + AUDIO_BASE_LEAD;
+        ahead = AUDIO_BASE_LEAD;
+      }
+      // Small residual backlog (e.g. a short burst received after a stall):
+      // gently speed playback up (<=8%) so audio settles back near the video
+      // instead of staying permanently behind. No samples are skipped.
+      var rate = 1.0;
+      if (ahead > 0.34) rate = 1.08;
+      else if (ahead > 0.22) rate = 1.04;
       var buf = ctx.createBuffer(chs, frames, sr);
       var fmt = ad.format;
       if (fmt === 'f32-planar') {
@@ -2474,11 +2518,17 @@ function markLive() {
       }
       var src = ctx.createBufferSource();
       src.buffer = buf;
+      if (rate !== 1.0) {
+        try { src.playbackRate.value = rate; } catch (eRate) {}
+      }
       src.connect(ctx.destination);
-      src.start(sink.nextTime);
-      sink.nextTime += dur;
+      var startAt = sink.nextTime;
+      src.start(startAt);
+      var played = dur / rate;
+      sink.nextTime = startAt + played;
+      sink.nodes.push({ node: src, end: sink.nextTime });
       sink.frames++;
-      sink.playedMs += dur * 1000;
+      sink.playedMs += played * 1000;
     } catch (err) {
       sink.errors++;
       sink.lastErr = String(err && err.message ? err.message : err);
@@ -2493,7 +2543,8 @@ function markLive() {
     var p = aacParamsFromAsc(csd);
     var sink = {
       kind: 'webaudio', sig: sig, closed: false, ctx: ctx, decoder: null,
-      frames: 0, dropped: 0, errors: 0, playedMs: 0, nextTime: 0, lastErr: ''
+      frames: 0, dropped: 0, errors: 0, playedMs: 0, nextTime: 0, lastErr: '',
+      nodes: [], underruns: 0, skipped: 0
     };
     try {
       sink.decoder = new AudioDecoder({
@@ -2527,9 +2578,11 @@ function markLive() {
   function sinkPushPacket(sink, pts, payload) {
     if (!sink || sink.closed || sink.kind !== 'webaudio' || !sink.decoder) return;
     if (sink.decoder.state !== 'configured') return;
-    // AAC-LC at 96 kbps is ~46 frames/s; >16 queued means the decode thread is
-    // behind, so skip ahead instead of building latency.
-    if (sink.decoder.decodeQueueSize > 16) { sink.dropped++; return; }
+    // Never drop on decodeQueueSize: the decoder drains in milliseconds (even
+    // a 400-frame burst decodes in ~1.5 s), while the old ">16 queued" check
+    // fired during main-thread jank or packet bursts and chopped audible
+    // chunks out of the stream (sound after silence started cut off).
+    if (sink.decoder.decodeQueueSize > 600) { sink.dropped++; return; }
     try {
       sink.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: pts, data: payload }));
     } catch (err) {
@@ -2605,6 +2658,12 @@ function markLive() {
     audioPlayer = null;
     if (ap) {
       ap.closed = true;
+      if (ap.nodes) {
+        for (var ni = 0; ni < ap.nodes.length; ni++) {
+          try { ap.nodes[ni].node.onended = null; ap.nodes[ni].node.stop(); } catch (err0) {}
+        }
+        ap.nodes = [];
+      }
       try { if (ap.decoder) ap.decoder.close(); } catch (err) {}
       try { if (ap.timer) clearInterval(ap.timer); } catch (err) {}
       try { if (ap.url) URL.revokeObjectURL(ap.url); } catch (err) {}
@@ -2767,6 +2826,66 @@ function markLive() {
     }
   }
 
+  function closeAudioSocket() {
+    if (audioWsRetryTimer) {
+      clearTimeout(audioWsRetryTimer);
+      audioWsRetryTimer = null;
+    }
+    var s = audioWs;
+    audioWs = null;
+    audioWsGen = -1;
+    if (s) {
+      s.onopen = null;
+      s.onmessage = null;
+      s.onerror = null;
+      s.onclose = null;
+      try { s.close(); } catch (err) {}
+    }
+  }
+
+  function openAudioSocket(gen) {
+    if (audioWs && audioWsGen === gen &&
+        (audioWs.readyState === 0 || audioWs.readyState === 1)) return;
+    if (audioWsRetryTimer) {
+      clearTimeout(audioWsRetryTimer);
+      audioWsRetryTimer = null;
+    }
+    if (audioWs) {
+      try { audioWs.onclose = null; audioWs.onmessage = null; audioWs.close(); } catch (err) {}
+      audioWs = null;
+    }
+    if (gen !== connectGeneration) return;
+    var url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/audio?ll=1';
+    var s;
+    try { s = new WebSocket(url); } catch (err) { return; }
+    s.binaryType = 'arraybuffer';
+    audioWs = s;
+    audioWsGen = gen;
+    s.onopen = function () {};
+    s.onmessage = function (event) {
+      if (audioWs !== s || gen !== connectGeneration) return;
+      if (typeof event.data === 'string') return;
+      var b0 = 0;
+      try { b0 = new Uint8Array(event.data)[0]; } catch (err) {}
+      if (b0 & 2) enqueueAudioPacket(event.data);
+    };
+    s.onerror = function () {};
+    s.onclose = function () {
+      if (audioWs !== s) return;
+      audioWs = null;
+      // Retry while the video socket is still alive. (Against an older APK
+      // that lacks /ws/audio the retry just fails quietly and audio keeps
+      // arriving on the video socket.)
+      if (gen === connectGeneration && wsConn) {
+        if (audioWsRetryTimer) clearTimeout(audioWsRetryTimer);
+        audioWsRetryTimer = setTimeout(function () {
+          audioWsRetryTimer = null;
+          if (gen === connectGeneration && wsConn) openAudioSocket(gen);
+        }, 1500);
+      }
+    };
+  }
+
   // Compact audio diagnostics (also used by automated tests).
   window.__lmAudioState = function () {
     var ap = audioPlayer;
@@ -2778,7 +2897,10 @@ function markLive() {
       playedMs: ap && ap.playedMs ? Math.round(ap.playedMs) : 0,
       ctx: audioCtx ? audioCtx.state : '',
       ctxTime: audioCtx ? audioCtx.currentTime : 0,
-      lastErr: ap ? (ap.lastErr || '') : ''
+      lastErr: ap ? (ap.lastErr || '') : '',
+      aheadMs: (ap && ap.kind === 'webaudio' && audioCtx) ? Math.round((ap.nextTime - audioCtx.currentTime) * 1000) : 0,
+      underruns: ap ? (ap.underruns || 0) : 0,
+      skipped: ap ? (ap.skipped || 0) : 0
     };
     if (ap && ap.kind === 'mse') {
       var ct = 0, end = 0;
@@ -3732,7 +3854,7 @@ function markLive() {
 
   function attemptWebSocketCodec(codec, gen, decodeAccel, onFail) {
     var wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/' + codec
-      + '?ll=1';
+      + '?ll=1&audio=0';
     var ws;
     try {
       ws = new WebSocket(wsUrl);
@@ -3892,6 +4014,7 @@ function markLive() {
         return;
       }
       requestKeyframeOn(ws);
+      openAudioSocket(gen);
       if (mseTimer) clearTimeout(mseTimer);
       mseTimer = setTimeout(function () {
         if (!settled && !gotConfig) {

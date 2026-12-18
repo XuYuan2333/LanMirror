@@ -100,6 +100,12 @@ public final class LanHttpServer {
         // instead of building a lag.
         private final boolean lowLatency;
         private volatile boolean lowProfile;
+        // Dedicated audio socket: receives audio packets only (no video, so a
+        // large video frame can never block audio delivery behind it in TCP).
+        private final boolean audioOnly;
+        // Video socket of the browser page: media sockets are split, so audio
+        // is not duplicated onto the video stream.
+        private final boolean audioDisabled;
 
         void setBudgetBytes(long bytes) {
             if (bytes <= 0) return;
@@ -127,13 +133,15 @@ public final class LanHttpServer {
         }
 
         WebSocketClient(Socket socket, OutputStream out, String codec, Runnable onBackpressure,
-                        boolean lowLatency, boolean lowProfile) {
+                        boolean lowLatency, boolean lowProfile, boolean audioOnly, boolean audioDisabled) {
             this.socket = socket;
             this.out = out;
             this.codec = codec;
             this.onBackpressure = onBackpressure;
             this.lowLatency = lowLatency;
             this.lowProfile = lowProfile;
+            this.audioOnly = audioOnly;
+            this.audioDisabled = audioDisabled;
             this.writerThread = new Thread(this::writeLoop, "LanMirror-WsOut");
             this.writerThread.setDaemon(true);
             this.writerThread.start();
@@ -141,6 +149,18 @@ public final class LanHttpServer {
 
         public String getCodec() {
             return codec;
+        }
+
+        public boolean isAudioOnly() {
+            return audioOnly;
+        }
+
+        boolean acceptsAudio() {
+            return !audioDisabled;
+        }
+
+        boolean acceptsVideo() {
+            return !audioOnly;
         }
 
         public boolean isOpen() {
@@ -157,9 +177,10 @@ public final class LanHttpServer {
             if (!isOpen() || payload == null || payload.length == 0) return;
             byte[] frame = encodeFrame(0x2, payload, 0, payload.length);
             if ((payload[0] & 2) != 0) {
-                enqueueAudioFrame(frame);
+                if (!audioDisabled) enqueueAudioFrame(frame);
                 return;
             }
+            if (audioOnly) return;
             boolean keyframe = (payload[0] & 1) != 0;
             enqueueVideoFrame(frame, keyframe);
         }
@@ -519,7 +540,7 @@ public final class LanHttpServer {
         byte[] payload = text.getBytes(UTF8);
         byte[] frame = encodeFrame(0x1, payload, 0, payload.length);
         for (WebSocketClient client : wsClients) {
-            client.enqueueControlFrame(frame);
+            if (client.acceptsVideo()) client.enqueueControlFrame(frame);
         }
     }
 
@@ -530,13 +551,13 @@ public final class LanHttpServer {
             // Audio packets (bit1) have their own queue: they are never
             // treated as video key frames and never trimmed with video GOPs.
             for (WebSocketClient client : wsClients) {
-                client.enqueueAudioFrame(frame);
+                if (client.acceptsAudio()) client.enqueueAudioFrame(frame);
             }
             return;
         }
         boolean keyframe = (payload[0] & 1) != 0;
         for (WebSocketClient client : wsClients) {
-            client.enqueueVideoFrame(frame, keyframe);
+            if (client.acceptsVideo()) client.enqueueVideoFrame(frame, keyframe);
         }
     }
 
@@ -549,6 +570,7 @@ public final class LanHttpServer {
     /** Closes clients subscribed to other codecs after switching encoder codec. */
     public void closeWebSocketsNotCodec(String keepCodec, int code, String reason) {
         for (WebSocketClient client : wsClients) {
+            if (client.isAudioOnly()) continue;
             if (keepCodec != null && keepCodec.equals(client.getCodec())) continue;
             try {
                 client.close(code, reason);
@@ -604,6 +626,8 @@ public final class LanHttpServer {
         boolean upgradeWebSocket;
         boolean lowLatency;
         boolean lowProfile;
+        boolean audioOnly;
+        boolean audioDisabled;
     }
 
     private void handleConnection(Socket socket) {
@@ -619,15 +643,18 @@ public final class LanHttpServer {
             } else if ("GET".equals(req.method) && "/stream".equals(req.path)) {
                 streamMjpeg(socket, out);
             } else if ("GET".equals(req.method) && ("/ws/hevc".equals(req.path)
-                    || "/ws/avc".equals(req.path) || "/ws/av1".equals(req.path))) {
+                    || "/ws/avc".equals(req.path) || "/ws/av1".equals(req.path)
+                    || "/ws/audio".equals(req.path))) {
                 if (!req.upgradeWebSocket || req.wsKey == null || req.wsKey.isEmpty()) {
                     sendResponse(out, 426, "Upgrade Required", "text/plain; charset=utf-8",
                             "WebSocket upgrade required".getBytes(UTF8));
                     return;
                 }
-                String codec = "/ws/hevc".equals(req.path) ? "hevc"
-                        : ("/ws/av1".equals(req.path) ? "av1" : "avc");
-                handleWebSocket(socket, in, out, req.wsKey, codec, req.lowLatency, req.lowProfile);
+                String codec = "/ws/audio".equals(req.path) ? ""
+                        : ("/ws/hevc".equals(req.path) ? "hevc"
+                        : ("/ws/av1".equals(req.path) ? "av1" : "avc"));
+                handleWebSocket(socket, in, out, req.wsKey, codec, req.lowLatency, req.lowProfile,
+                        req.audioOnly, req.audioDisabled);
             } else if ("/api/status".equals(req.path) || "/api/ping".equals(req.path)) {
                 sendJson(out, handler.handleApi(req.path, req.body));
             } else if ("GET".equals(req.method) && "/api/speed".equals(req.path)) {
@@ -676,7 +703,9 @@ public final class LanHttpServer {
             String q = target.substring(query + 1);
             req.lowLatency = q.contains("ll=1");
             req.lowProfile = q.contains("lat=low");
+            req.audioDisabled = q.contains("audio=0");
         }
+        if ("/ws/audio".equals(req.path)) req.audioOnly = true;
         if (!req.path.startsWith("/")) {
             req.path = "/" + req.path;
         }
@@ -717,7 +746,7 @@ public final class LanHttpServer {
     }
 
     private void handleWebSocket(Socket socket, InputStream in, OutputStream out, String key, String codec,
-                                 boolean lowLatency, boolean lowProfile) {
+                                 boolean lowLatency, boolean lowProfile, boolean audioOnly, boolean audioDisabled) {
         WebSocketClient client = null;
         try {
             String accept = computeWsAccept(key);
@@ -732,7 +761,14 @@ public final class LanHttpServer {
             } catch (IOException ignored) {
             }
 
-            client = new WebSocketClient(socket, out, codec, this::notifyBackpressure, lowLatency, lowProfile);
+            if (audioOnly) {
+                try {
+                    socket.setSendBufferSize(128 * 1024);
+                } catch (IOException ignored) {
+                }
+            }
+            client = new WebSocketClient(socket, out, codec, this::notifyBackpressure, lowLatency, lowProfile,
+                    audioOnly, audioDisabled);
             client.setBudgetBytes(videoBudgetBytes);
             wsClients.add(client);
             handler.onClientsChanged(getClientCount());

@@ -78,6 +78,10 @@ public final class JvmServerTest {
     private static byte[] audioAsc = null;
     private static final List<byte[]> audioFrames = new ArrayList<>();
     private static volatile boolean audioConfigPending = false;
+    private static volatile long audioGapUntilNs = 0L;
+    private static volatile boolean audioGapBurst = false;
+    private static volatile boolean audioGapFreeze = false;
+    private static final List<byte[]> audioGapBacklog = new ArrayList<>();
 
     public static void main(String[] args) throws Exception {
         int preferred = Integer.parseInt(args[0]);
@@ -208,6 +212,10 @@ public final class JvmServerTest {
 
             @Override
             public void onWebSocketOpened(LanHttpServer.WebSocketClient client, String codec) {
+                if (client.isAudioOnly()) {
+                    audioConfigPending = true;
+                    return;
+                }
                 if (rejectWs) {
                     client.sendText("{\"type\":\"error\",\"codec\":\"" + codec + "\",\"message\":\"mock: encoder unavailable\"}");
                     client.close(1011, "encoder unavailable");
@@ -309,6 +317,35 @@ public final class JvmServerTest {
                         System.arraycopy(audioAsc, 0, cfg, 9, audioAsc.length);
                         server.broadcastWebSocketBinary(cfg);
                     }
+                    long gapUntil = audioGapUntilNs;
+                    if (gapUntil > 0 && now < gapUntil) {
+                        // Simulate a delivery stall: either lose the audio or queue it (burst).
+                        // With "freeze" the capture simply produces nothing (no frames lost).
+                        if (audioGapFreeze) continue;
+                        byte[] skipped = audioFrames.get(idx % audioFrames.size());
+                        idx++;
+                        ptsUs += 21_333L;
+                        if (audioGapBurst) {
+                            synchronized (audioGapBacklog) {
+                                if (audioGapBacklog.size() < 60) audioGapBacklog.add(skipped);
+                            }
+                        }
+                        continue;
+                    }
+                    if (gapUntil > 0 && now >= gapUntil) {
+                        audioGapUntilNs = 0L;
+                        synchronized (audioGapBacklog) {
+                            if (!audioGapBacklog.isEmpty()) {
+                                for (byte[] b : audioGapBacklog) {
+                                    byte[] p2 = new byte[9 + b.length];
+                                    p2[0] = 2;
+                                    System.arraycopy(b, 0, p2, 9, b.length);
+                                    server.broadcastWebSocketBinary(p2);
+                                }
+                                audioGapBacklog.clear();
+                            }
+                        }
+                    }
                     byte[] payload = audioFrames.get(idx % audioFrames.size());
                     idx++;
                     byte[] packet = new byte[9 + payload.length];
@@ -384,6 +421,25 @@ public final class JvmServerTest {
             case "/__ws_hevc_reject":
                 rejectHevc = body.contains("\"reject\"") && body.contains("true");
                 return "{\"ok\":true}";
+            case "/__audio_gap": {
+                long ms = 1000L;
+                try {
+                    int p = body.indexOf("\"ms\"");
+                    if (p >= 0) {
+                        int c = body.indexOf(':', p);
+                        int e = c + 1;
+                        while (e < body.length() && (Character.isDigit(body.charAt(e)) || body.charAt(e) == ' ')) e++;
+                        ms = Long.parseLong(body.substring(c + 1, e).trim());
+                    }
+                } catch (Throwable ignored) {
+                }
+                ms = Math.max(50L, Math.min(ms, 5000L));
+                audioGapBurst = body.contains("burst");
+                audioGapFreeze = body.contains("freeze");
+                synchronized (audioGapBacklog) { audioGapBacklog.clear(); }
+                audioGapUntilNs = System.nanoTime() + ms * 1_000_000L;
+                return "{\"ok\":true}";
+            }
             case "/__ws_idle": {
                 long ms = 1000L;
                 try {
