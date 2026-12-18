@@ -438,6 +438,8 @@ internal enum DockIconKind
     Recents,
     Screen,
     ScreenOn,
+    Speaker,
+    SpeakerMuted,
     Text,
     Fullscreen
 }
@@ -547,6 +549,32 @@ internal sealed class DockButton : Control
                     g.DrawLine(pen, x1, y1, x2, y2);
                 }
                 break;
+            case DockIconKind.Speaker:
+            case DockIconKind.SpeakerMuted:
+            {
+                // Small speaker cone pointing right.
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(cx - 8.5f, cy - 2.6f),
+                    new PointF(cx - 5.2f, cy - 2.6f),
+                    new PointF(cx - 1.4f, cy - 6.2f),
+                    new PointF(cx - 1.4f, cy + 6.2f),
+                    new PointF(cx - 5.2f, cy + 2.6f),
+                    new PointF(cx - 8.5f, cy + 2.6f),
+                    new PointF(cx - 8.5f, cy - 2.6f)
+                });
+                if (kind == DockIconKind.Speaker)
+                {
+                    g.DrawArc(pen, cx - 1.0f, cy - 4.4f, 6.4f, 8.8f, -55f, 110f);
+                    g.DrawArc(pen, cx - 1.6f, cy - 7.2f, 10.6f, 14.4f, -55f, 110f);
+                }
+                else
+                {
+                    g.DrawLine(pen, cx + 1.4f, cy - 4f, cx + 6.6f, cy + 4f);
+                    g.DrawLine(pen, cx + 6.6f, cy - 4f, cx + 1.4f, cy + 4f);
+                }
+                break;
+            }
             case DockIconKind.Text:
                 using (var p = Theme.RoundRect(new RectangleF(cx - 9f, cy - 5.5f, 18f, 11f), 2.6f))
                     g.DrawPath(pen, p);

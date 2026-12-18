@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
-VER="${1:-1.1.0}"
+VER="${1:-1.2.0}"
 DOTNET="${DOTNET:-dotnet}"
 if ! command -v "$DOTNET" >/dev/null 2>&1 && [ -x /home/user/.dotnet/dotnet ]; then
   DOTNET=/home/user/.dotnet/dotnet

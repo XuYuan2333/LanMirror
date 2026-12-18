@@ -25,7 +25,9 @@ public sealed class MainForm : Form
     private readonly Panel _dockWrap;
     private readonly RoundedPanel _dockPanel;
     private readonly DockButton _screenBtn;
+    private readonly DockButton _soundBtn;
     private readonly DockButton _fullBtn;
+    private readonly AudioPlayer _audioPlayer = new();
     private readonly FooterPanel _footer;
     private readonly ContextMenuStrip _codecMenu;
     private readonly System.Windows.Forms.Timer _statsTimer;
@@ -41,10 +43,11 @@ public sealed class MainForm : Form
     private string _toastText = "";
     private long _toastUntilTicks;
     private bool _screenOff;
+    private bool _muted;
     private int _codecIndex;
 
     private bool _fullscreen;
-    private FormBorderStyle _prevBorder;
+    private long _savedStyle;
     private FormWindowState _prevState;
     private Rectangle _prevBounds;
     private Padding _prevBodyPadding;
@@ -221,38 +224,41 @@ public sealed class MainForm : Form
         var dockGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 6,
+            ColumnCount = 7,
             RowCount = 1,
             BackColor = Theme.Panel,
             Margin = Padding.Empty,
             Padding = Padding.Empty
         };
-        for (int i = 0; i < 6; i++)
-            dockGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16.6667F));
+        for (int i = 0; i < 7; i++)
+            dockGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 14.2857F));
         dockGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
         var backBtn = MakeDockButton(DockIconKind.Back, "返回");
         var homeBtn = MakeDockButton(DockIconKind.Home, "主页");
         var recentBtn = MakeDockButton(DockIconKind.Recents, "任务");
         _screenBtn = MakeDockButton(DockIconKind.Screen, "熄屏");
+        _soundBtn = MakeDockButton(DockIconKind.Speaker, "声音");
         var textBtn = MakeDockButton(DockIconKind.Text, "文字");
         _fullBtn = MakeDockButton(DockIconKind.Fullscreen, "全屏");
         _tips.SetToolTip(backBtn, "返回（右键 / Esc）");
         _tips.SetToolTip(homeBtn, "主页（中键）");
         _tips.SetToolTip(recentBtn, "最近任务");
         _tips.SetToolTip(_screenBtn, "手机熄屏 / 亮屏");
+        _tips.SetToolTip(_soundBtn, "电脑端声音开关");
         _tips.SetToolTip(textBtn, "输入文字（Ctrl+V 可直接粘贴）");
         _tips.SetToolTip(_fullBtn, "全屏 / 退出全屏（F11）");
         _tips.SetToolTip(_videoPanel, "左键点击/拖动 = 触控\n右键 = 返回，中键 = 主页，滚轮 = 滑动\nF11 = 全屏，Ctrl+V = 粘贴文字");
 
-        backBtn.Click += (_, _) => { Nav("back"); FocusVideo(); };
-        homeBtn.Click += (_, _) => { Nav("home"); FocusVideo(); };
-        recentBtn.Click += (_, _) => { Nav("recents"); FocusVideo(); };
-        _screenBtn.Click += (_, _) => { ToggleScreen(); FocusVideo(); };
-        textBtn.Click += (_, _) => { OpenTextDialog(); FocusVideo(); };
-        _fullBtn.Click += (_, _) => { ToggleFullscreen(); FocusVideo(); };
+        backBtn.Click += (_, _) => UiClick(() => Nav("back"));
+        homeBtn.Click += (_, _) => UiClick(() => Nav("home"));
+        recentBtn.Click += (_, _) => UiClick(() => Nav("recents"));
+        _screenBtn.Click += (_, _) => UiClick(ToggleScreen);
+        _soundBtn.Click += (_, _) => UiClick(ToggleMute);
+        textBtn.Click += (_, _) => UiClick(OpenTextDialog);
+        _fullBtn.Click += (_, _) => UiClick(ToggleFullscreen);
 
-        DockButton[] dockButtons = { backBtn, homeBtn, recentBtn, _screenBtn, textBtn, _fullBtn };
+        DockButton[] dockButtons = { backBtn, homeBtn, recentBtn, _screenBtn, _soundBtn, textBtn, _fullBtn };
         for (int i = 0; i < dockButtons.Length; i++)
             dockGrid.Controls.Add(dockButtons[i], i, 0);
         _dockPanel.Controls.Add(dockGrid);
@@ -289,10 +295,11 @@ public sealed class MainForm : Form
                 BeginConnect();
             }
         };
-        _connectBtn.Click += (_, _) => { ToggleConnect(); FocusVideo(); };
+        _connectBtn.Click += (_, _) => UiClick(ToggleConnect);
         _codecPicker.Click += (_, _) => ShowCodecMenu();
 
         _videoPanel.Resize += (_, _) => _video?.NotifyViewportChanged();
+        _videoPanel.HandleCreated += (_, _) => _video?.Rebind();
 
         _statsTimer = new System.Windows.Forms.Timer { Interval = 200 };
         _statsTimer.Tick += (_, _) => RefreshStatus();
@@ -303,6 +310,7 @@ public sealed class MainForm : Form
         UpdateCodecText();
         UpdateConnectUi(false);
         UpdateScreenButton();
+        UpdateSoundButton();
 
         Shown += OnFormShown;
         FormClosing += OnFormClosing;
@@ -370,6 +378,13 @@ public sealed class MainForm : Form
         _connectBtn.Invalidate();
     }
 
+    private void UpdateSoundButton()
+    {
+        _soundBtn.Icon = _muted ? DockIconKind.SpeakerMuted : DockIconKind.Speaker;
+        _soundBtn.LabelText = _muted ? "静音" : "声音";
+        _soundBtn.Invalidate();
+    }
+
     private void UpdateScreenButton()
     {
         _screenBtn.LabelText = _screenOff ? "亮屏" : "熄屏";
@@ -382,6 +397,16 @@ public sealed class MainForm : Form
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    private static void SetWindowCorner(IntPtr handle, bool rounded)
+    {
+        try
+        {
+            int pref = rounded ? 2 : 1; // DWMWCP_ROUND / DWMWCP_DONOTROUND
+            DwmSetWindowAttribute(handle, 33, ref pref, sizeof(int));
+        }
+        catch { }
+    }
 
     private static void ApplyDarkChrome(IntPtr handle)
     {
@@ -432,6 +457,10 @@ public sealed class MainForm : Form
             _video.OnPaste = PasteClipboard;
             _video.OnVideoSizeChanged = OnVideoSizeChanged;
             _video.Initialize();
+            // SDL is up at this point, so the audio subsystem joins the same runtime.
+            _audioPlayer.Muted = _muted;
+            _audioPlayer.Open();
+            if (_audioPlayer.LastError.Length > 0) LogLine("audio: " + _audioPlayer.LastError);
             Application.Idle += OnApplicationIdle;
             _appIdleHooked = true;
         }
@@ -472,6 +501,7 @@ public sealed class MainForm : Form
         try { _statsTimer.Stop(); _statsTimer.Dispose(); } catch { }
         try { _video?.Dispose(); } catch { }
         try { _pool.Dispose(); } catch { }
+        try { _audioPlayer.Dispose(); } catch { }
         try { _codecMenu.Dispose(); } catch { }
     }
 
@@ -519,7 +549,7 @@ public sealed class MainForm : Form
             OnToast = s => PostIfCurrent(conn, () => ShowToastOnUi(s)),
             OnConfig = (codecName, w, h) => PostIfCurrent(conn, () => { })
         };
-        conn = new PhoneConnection(host, port, codec, _pool, callbacks);
+        conn = new PhoneConnection(host, port, codec, _pool, callbacks, _audioPlayer);
         _connection = conn;
         UpdateConnectUi(true);
         _stateText = "正在连接 " + host + ":" + port + "…";
@@ -540,6 +570,7 @@ public sealed class MainForm : Form
             try { conn.Dispose(); } catch { }
         }
         _video?.ClearVideo();
+        _audioPlayer.Clear();
         UpdateConnectUi(false);
         _stateText = state;
         _screenOff = false;
@@ -747,51 +778,107 @@ public sealed class MainForm : Form
         Location = new Point(x, y);
     }
 
+    // Win32 style bits used for borderless fullscreen without changing
+    // FormBorderStyle: that property recreates the window handle at runtime,
+    // which killed the SDL child surface and made fullscreen "flash" back.
+    private const int GWL_STYLE = -16;
+    private const long WS_CAPTION = 0x00C00000L;
+    private const long WS_THICKFRAME = 0x00040000L;
+    private const long WS_MINIMIZEBOX = 0x00020000L;
+    private const long WS_MAXIMIZEBOX = 0x00010000L;
+    private const long WS_SYSMENU = 0x00080000L;
+    private const uint SWP_FRAMECHANGED = 0x0020;
+    private const uint SWP_NOZORDER = 0x0004;
+    private const uint SWP_NOOWNERZORDER = 0x0200;
+    private const uint SWP_SHOWWINDOW = 0x0040;
+
     private void ToggleFullscreen()
     {
-        if (!_fullscreen)
-        {
-            _prevBorder = FormBorderStyle;
-            _prevState = WindowState;
-            _prevBounds = Bounds;
-            _prevBodyPadding = _body.Padding;
-            _prevFrameRadius = _videoFrame.CornerRadius;
-            _prevFrameBorder = _videoFrame.BorderWidth;
-
-            _header.Visible = false;
-            _dockWrap.Visible = false;
-            _footer.Visible = false;
-            _body.Padding = Padding.Empty;
-            _videoFrame.CornerRadius = 0;
-            _videoFrame.BorderWidth = 0;
-
-            FormBorderStyle = FormBorderStyle.None;
-            WindowState = FormWindowState.Normal;
-            var scr = Screen.FromControl(this);
-            Bounds = scr.Bounds;
-            _fullscreen = true;
-            _fullBtn.LabelText = "还原";
-        }
-        else
-        {
-            _header.Visible = true;
-            _dockWrap.Visible = true;
-            _footer.Visible = true;
-            _body.Padding = _prevBodyPadding;
-            _videoFrame.CornerRadius = _prevFrameRadius;
-            _videoFrame.BorderWidth = _prevFrameBorder;
-
-            FormBorderStyle = _prevBorder;
-            WindowState = FormWindowState.Normal;
-            Bounds = _prevBounds;
-            if (_prevState == FormWindowState.Maximized) WindowState = FormWindowState.Maximized;
-            _fullscreen = false;
-            _fullBtn.LabelText = "全屏";
-        }
+        if (!_fullscreen) EnterFullscreen();
+        else ExitFullscreen();
         Activate();
         FocusVideo();
         _video?.PollEvents();
         _video?.NotifyViewportChanged();
+    }
+
+    private void EnterFullscreen()
+    {
+        _prevState = WindowState;
+        _prevBounds = Bounds;
+        _prevBodyPadding = _body.Padding;
+        _prevFrameRadius = _videoFrame.CornerRadius;
+        _prevFrameBorder = _videoFrame.BorderWidth;
+
+        if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
+
+        _header.Visible = false;
+        _dockWrap.Visible = false;
+        _footer.Visible = false;
+        _body.Padding = Padding.Empty;
+        _videoFrame.CornerRadius = 0;
+        _videoFrame.BorderWidth = 0;
+
+        var scr = Screen.FromControl(this).Bounds;
+        _savedStyle = User32.GetWindowLongPtr(Handle, GWL_STYLE).ToInt64();
+        long borderless = _savedStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+        User32.SetWindowLongPtr(Handle, GWL_STYLE, (IntPtr)borderless);
+        User32.SetWindowPos(Handle, IntPtr.Zero, scr.X, scr.Y, scr.Width, scr.Height,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        SetWindowCorner(Handle, false);
+        _fullscreen = true;
+        _fullBtn.LabelText = "还原";
+    }
+
+    private void ExitFullscreen()
+    {
+        _header.Visible = true;
+        _dockWrap.Visible = true;
+        _footer.Visible = true;
+        _body.Padding = _prevBodyPadding;
+        _videoFrame.CornerRadius = _prevFrameRadius;
+        _videoFrame.BorderWidth = _prevFrameBorder;
+
+        if (_savedStyle != 0)
+        {
+            User32.SetWindowLongPtr(Handle, GWL_STYLE, (IntPtr)_savedStyle);
+            _savedStyle = 0;
+        }
+        User32.SetWindowPos(Handle, IntPtr.Zero, _prevBounds.X, _prevBounds.Y, _prevBounds.Width, _prevBounds.Height,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        SetWindowCorner(Handle, true);
+        if (_prevState == FormWindowState.Maximized) WindowState = FormWindowState.Maximized;
+        _fullscreen = false;
+        _fullBtn.LabelText = "全屏";
+    }
+
+    /// <summary>
+    /// Run a toolbar/dock action while shielding the SDL surface from the same
+    /// physical click (otherwise the click can leak into a phone tap).
+    /// </summary>
+    private void UiClick(Action action)
+    {
+        _video?.SuppressInput(200);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            FocusVideo();
+        }
+    }
+
+    private void ToggleMute()
+    {
+        _muted = !_muted;
+        _audioPlayer.Muted = _muted;
+        _soundBtn.Icon = _muted ? DockIconKind.SpeakerMuted : DockIconKind.Speaker;
+        _soundBtn.LabelText = _muted ? "静音" : "声音";
+        _soundBtn.Invalidate();
+        SaveSettings();
+        if (!_muted) _audioPlayer.Clear();
+        ShowToastOnUi(_muted ? "电脑端声音已关闭" : "电脑端声音已开启");
     }
 
     // ------------------------------------------------------------------
@@ -813,6 +900,13 @@ public sealed class MainForm : Form
     private void OnFormKeyDown(object? sender, KeyEventArgs e)
     {
         if (_video != null && _video.RecentlyHandledKey) return;
+        if (e.KeyCode == Keys.Escape && _fullscreen)
+        {
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            ToggleFullscreen();
+            return;
+        }
         if (e.KeyCode == Keys.F11)
         {
             e.Handled = true;
@@ -927,6 +1021,10 @@ public sealed class MainForm : Form
             string cm = conn.CaptureMode;
             if (cm.Length > 0 && cm != "scrcpy" && cm != "shizuku")
                 left += " · 手机不是增强模式，触控不可用";
+            if (conn.AudioRoute == "phone")
+                left += " · 手机端未共享音频（声音设为仅手机）";
+            else if (conn.AudioFrames == 0 && conn.AudioReady)
+                left += " · 等待音频数据…";
         }
         _footer.LeftText = left;
         _footer.LeftColor = toast ? Theme.Warn
@@ -952,6 +1050,7 @@ public sealed class MainForm : Form
                 " · 解码 " + video.DecodeAvgMs.ToString("0.0", CultureInfo.InvariantCulture) + "ms" +
                 " · 收→显 " + video.RecvToPresentAvgMs.ToString("0.0", CultureInfo.InvariantCulture) + "ms";
             if (rtt >= 0) stats += " · RTT " + rtt.ToString(CultureInfo.InvariantCulture) + "ms";
+            if (_muted) stats += " · 静音";
             long lost = video.OverwrittenFrames + conn.DroppedFrames;
             if (lost > 0) stats += " · 丢 " + lost.ToString(CultureInfo.InvariantCulture);
             if (toast || _fullscreen) stats = "";
@@ -967,6 +1066,7 @@ public sealed class MainForm : Form
     {
         public string Address { get; set; } = "";
         public int Codec { get; set; }
+        public bool Mute { get; set; }
     }
 
     private void LoadSettings()
@@ -981,6 +1081,7 @@ public sealed class MainForm : Form
                 {
                     _addrField.Input.Text = s.Address ?? "";
                     if (s.Codec >= 0 && s.Codec <= 2) _codecIndex = s.Codec;
+                    _muted = s.Mute;
                 }
             }
         }
@@ -994,7 +1095,7 @@ public sealed class MainForm : Form
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath)!);
-            var s = new Settings { Address = _addrField.Input.Text.Trim(), Codec = _codecIndex };
+            var s = new Settings { Address = _addrField.Input.Text.Trim(), Codec = _codecIndex, Mute = _muted };
             File.WriteAllText(_settingsPath, JsonSerializer.Serialize(s));
         }
         catch { }

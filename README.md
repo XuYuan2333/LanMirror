@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.9.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.10.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.9.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.10.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.9.0（versionCode 41，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.10.0（versionCode 42，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.9.0`（Android APK、Windows 客户端 v1.1.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.10.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -32,11 +32,17 @@
 
 # Windows 客户端（需要 .NET 8 SDK，详见 client-windows/README.md）
 # client-windows/native-win64/ 的 SDL2/FFmpeg DLL 不入库；从 Releases 的
-# LanMirrorClient-v1.1.0-win64.zip 中解压 DLL 到该目录后再运行：
-./build-client.sh 1.1.0
+# LanMirrorClient-v1.2.0-win64.zip 中解压 DLL 到该目录后再运行：
+./build-client.sh 1.2.0
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.10.0：修复电脑端没有声音 + 全屏/误触
+
+- **音频包头标志修正（根因）**：音频包的 bit0 被同时用于“编码配置”和“关键帧”，而客户端按 bit0 判定配置，导致每一帧音频都被当成新的 AudioSpecificConfig：浏览器会不停重建音频管线，电脑端始终无声。现在 bit0 只表示编码配置；两侧同时兼容旧包（配置载荷固定很短）。
+- 手机端缓存音频编码配置，新 WebSocket 客户端接入时立即补发，重连/后连接也能出声。
+- Windows 客户端升级 v1.2.0：原生 AAC 解码 + SDL 低延迟音频输出（约 20–60ms）、底部“声音/静音”开关；全屏改为直接改窗口样式（不再重建句柄）；点底部按钮不会再误触手机画面。
 
 ## v3.0.0 重构：去掉 Shizuku，内置「无线调试 ADB + scrcpy-server」
 
@@ -326,17 +332,19 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 - Conscrypt 2.6.1 native 库（Apache-2.0）、BouncyCastle 1.84（MIT 风格 Bouncy Castle License）
 - 构建：`./build-apk.sh`（无 Gradle，JDK 17 + Android SDK build-tools 34.0.0）
 
-## Windows 客户端（v1.1.0，强烈推荐）
+## Windows 客户端（v1.2.0，强烈推荐）
 
 > **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-发布包：`dist/LanMirrorClient-v1.1.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端继续使用现有 v4.9.0 APK，无需重装。
+发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.10.0 APK（后连接客户端也能收到音频编码配置）。
 
-- 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 文字 / 全屏）；内置品牌应用图标
+- 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 声音 / 文字 / 全屏）；内置品牌应用图标
+- 电脑端声音：客户端内置 AAC 解码 + SDL 低延迟音频输出，底部“声音/静音”一键切换
 - 低延迟链路：`TCP_NODELAY` 自建轻量 WebSocket；操控事件驱动发送（按下/抬起优先、move 最新值合并、发送缓冲池化）；收包零拷贝 Memory 重载；自定义 `WM_APP` 消息替代每帧 `BeginInvoke`；SDL2 优先 D3D11 并关闭 vsync，只呈现最新帧
 - 细节稳定性：窗口缩放/全屏切换立即重绘最后纹理；断线重连清空旧画面与统计；DWM 深色标题栏 / Win11 圆角；横竖屏自动适配窗口比例；鼠标滑出画框持续拖动
 - 操作：左键触控、右键返回、中键主页、滚轮滑动、基础键盘与 Ctrl+V、文字输入框、熄屏/亮屏、F11 全屏；状态栏显示分辨率/FPS、解码耗时、收→显耗时、RTT、丢帧
 - 技术栈：C# .NET 8 WinForms + SDL2 2.32.10 + FFmpeg 8.1（H.264/HEVC 低延迟单线程软解）+ FFmpeg.AutoGen
-- 限制：无音频、无 UHID 键盘、无 AV1；兼容模式仅可看画面，连续触控需手机增强模式
-- 重新打包：`./build-client.sh 1.1.0`（需要 .NET 8 SDK；输出 `build/win-client/publish` 与 `dist/LanMirrorClient-v1.1.0-win64.zip`）
+- v1.2.0 修复：全屏无效（窗口句柄被重建）、点底部按钮误触手机、电脑端无声音、画面句柄变化黑屏
+- 限制：无 UHID 键盘、无 AV1；兼容模式仅可看画面，连续触控需手机增强模式
+- 重新打包：`./build-client.sh 1.2.0`（需要 .NET 8 SDK；输出 `build/win-client/publish` 与 `dist/LanMirrorClient-v1.2.0-win64.zip`）
 - 客户端说明：`client-windows/README.md`；随包附带 `使用说明.txt`

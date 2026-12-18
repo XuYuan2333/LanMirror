@@ -35,6 +35,7 @@ public sealed unsafe class SdlVideoHost : IDisposable
     private bool _touchActive;
     private double _lastNx, _lastNy;
     private long _lastKeyEventTicks;
+    private long _suppressUntilTicks;
 
     /// <summary>True when SDL just handled a key/text event, so WinForms fallbacks stay quiet.</summary>
     public bool RecentlyHandledKey =>
@@ -77,11 +78,22 @@ public sealed unsafe class SdlVideoHost : IDisposable
     public void Initialize()
     {
         if (_initialized) return;
-        int rc = Sdl2.SDL_Init(Sdl2.SDL_INIT_VIDEO);
-        if (rc != 0)
+        if (Sdl2.SDL_Init(Sdl2.SDL_INIT_VIDEO) != 0)
         {
             throw new InvalidOperationException("SDL_Init 失败: " + SdlError());
         }
+        CreateWindowAndRenderer();
+        Sdl2.SDL_StartTextInput();
+
+        _rectDirty = true;
+        _pollTimer = new System.Windows.Forms.Timer { Interval = 8 };
+        _pollTimer.Tick += (_, _) => PollEvents();
+        _pollTimer.Start();
+        _initialized = true;
+    }
+
+    private void CreateWindowAndRenderer()
+    {
         _window = Sdl2.SDL_CreateWindowFrom(_panel.Handle);
         if (_window == IntPtr.Zero)
         {
@@ -107,17 +119,36 @@ public sealed unsafe class SdlVideoHost : IDisposable
         {
             throw new InvalidOperationException("SDL_CreateRenderer 失败: " + SdlError());
         }
-        // Never block the UI thread on a vsync fence; the newest frame always wins.
         Sdl2.SDL_RenderSetVSync(_renderer, 0);
         Sdl2.SDL_RenderClear(_renderer);
         Sdl2.SDL_RenderPresent(_renderer);
-        Sdl2.SDL_StartTextInput();
-
+        _texture = IntPtr.Zero;
+        _texW = 0;
+        _texH = 0;
         _rectDirty = true;
-        _pollTimer = new System.Windows.Forms.Timer { Interval = 8 };
-        _pollTimer.Tick += (_, _) => PollEvents();
-        _pollTimer.Start();
-        _initialized = true;
+    }
+
+    /// <summary>
+    /// Recreate the SDL window/renderer after the host panel got a new native
+    /// handle (DPI change, parent style change). Keeps decoding, drops only the
+    /// last texture, which the next frame restores.
+    /// </summary>
+    public void Rebind()
+    {
+        if (!_initialized || _disposed || !_panel.IsHandleCreated) return;
+        try
+        {
+            ClearPending();
+            if (_texture != IntPtr.Zero) { Sdl2.SDL_DestroyTexture(_texture); _texture = IntPtr.Zero; }
+            if (_renderer != IntPtr.Zero) { Sdl2.SDL_DestroyRenderer(_renderer); _renderer = IntPtr.Zero; }
+            if (_window != IntPtr.Zero) { Sdl2.SDL_DestroyWindow(_window); _window = IntPtr.Zero; }
+            CreateWindowAndRenderer();
+            NotifyViewportChanged();
+        }
+        catch
+        {
+            // Rendering will recover on the next frame / resize.
+        }
     }
 
     private static string SdlError()
@@ -473,6 +504,33 @@ public sealed unsafe class SdlVideoHost : IDisposable
         if (hasPrintable) OnText?.Invoke(text);
     }
 
+    /// <summary>
+    /// Ignore SDL mouse events for a short window after a WinForms button was
+    /// clicked, so dock clicks never leak into a phone tap.
+    /// </summary>
+    public void SuppressInput(int ms)
+    {
+        long until = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * (ms / 1000.0));
+        Interlocked.Exchange(ref _suppressUntilTicks, until);
+    }
+
+    private bool InputSuppressed => Stopwatch.GetTimestamp() < Interlocked.Read(ref _suppressUntilTicks);
+
+    /// <summary>True when the OS cursor is physically inside this panel's client area.</summary>
+    private bool PointerOverPanel()
+    {
+        try
+        {
+            if (!User32.GetCursorPos(out var pt)) return true;
+            if (!User32.ScreenToClient(_panel.Handle, ref pt)) return true;
+            return pt.X >= 0 && pt.Y >= 0 && pt.X < _panel.ClientSize.Width && pt.Y < _panel.ClientSize.Height;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     private bool InsideVideo(int x, int y)
     {
         return _dst.w > 0 && _dst.h > 0 && x >= _dst.x && x < _dst.x + _dst.w && y >= _dst.y && y < _dst.y + _dst.h;
@@ -488,6 +546,9 @@ public sealed unsafe class SdlVideoHost : IDisposable
 
     private void HandleButtonDown(byte button, int x, int y)
     {
+        if (InputSuppressed) return;
+        if (!PointerOverPanel()) return;
+        if (!HasVideo) return;
         try { User32.SetFocus(_panel.Handle); } catch { }
         if (!_touchActive)
         {

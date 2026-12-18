@@ -133,6 +133,9 @@ public class CastService extends Service {
     private final AtomicInteger encoderGeneration = new AtomicInteger(0);
     private volatile String encoderCodec = "";
     private volatile String encoderConfigJson = null;
+    // Audio codec config (AAC AudioSpecificConfig) is produced only once when the
+    // encoder starts; keep the packet so clients that connect later still get it.
+    private volatile byte[] lastAudioConfigPacket = null;
     private volatile boolean encoderFormatReady = false;
     private volatile boolean encoderStarting = false;
     private volatile long lastScrcpyResetUptimeMs = 0;
@@ -737,6 +740,7 @@ public class CastService extends Service {
         videoEncoder = codec;
         encoderInputSurface = inputSurface;
         encoderConfigJson = null;
+        lastAudioConfigPacket = null;
         encoderFormatReady = false;
         transport = codecName;
         resetEncoderStats();
@@ -921,6 +925,7 @@ public class CastService extends Service {
         encoderH = dims[1];
         encoderCodec = codecName;
         encoderConfigJson = null;
+        lastAudioConfigPacket = null;
         encoderFormatReady = false;
         encoderStarting = true;
         encoderRunning = true;
@@ -977,6 +982,7 @@ public class CastService extends Service {
                             encoderStarting = false;
                             encoderCodec = "";
                             encoderConfigJson = null;
+        lastAudioConfigPacket = null;
                             encoderFormatReady = false;
                             LanHttpServer s = httpServer;
                             if (s != null && s.getWebSocketCount() > 0) {
@@ -1096,6 +1102,7 @@ public class CastService extends Service {
             }
         }
         encoderConfigJson = null;
+        lastAudioConfigPacket = null;
         encoderFormatReady = false;
         encoderCodec = "";
         encoderW = 0;
@@ -1435,6 +1442,7 @@ public class CastService extends Service {
             }
         }
         encoderConfigJson = null;
+        lastAudioConfigPacket = null;
         encoderFormatReady = false;
         encoderCodec = "";
         encoderW = 0;
@@ -2031,6 +2039,16 @@ public class CastService extends Service {
             }
             captureHandler.post(() -> startEncoderPipeline(codec, client));
             if (!scrcpyMode) captureHandler.post(CastService.this::startProjectionAudio);
+            // Replay the cached audio config: a client joining an already running
+            // session would otherwise receive audio frames it cannot decode.
+            captureHandler.post(() -> {
+                byte[] cfg = lastAudioConfigPacket;
+                if (cfg == null || "phone".equals(audioRoute)) return;
+                try {
+                    if (client.isOpen()) client.sendBinary(cfg);
+                } catch (Throwable ignored) {
+                }
+            });
         }
 
         @Override
@@ -2494,11 +2512,15 @@ public class CastService extends Service {
     private void publishAudioPacket(boolean config, boolean key, long ptsUs, byte[] data) {
         if (data == null || data.length == 0) return;
         byte[] packet = new byte[9 + data.length];
-        packet[0] = (byte) (2 | ((config || key) ? 1 : 0));
+        // Bit0 means "codec config" for audio packets (bit1 marks audio). Audio
+        // keyframes must NOT set it, otherwise clients rebuild the decoder with
+        // a media payload as AudioSpecificConfig and playback dies.
+        packet[0] = (byte) (2 | (config ? 1 : 0));
         for (int i = 0; i < 8; i++) {
             packet[1 + i] = (byte) ((ptsUs >>> (56 - i * 8)) & 0xffL);
         }
         System.arraycopy(data, 0, packet, 9, data.length);
+        if (config) lastAudioConfigPacket = packet;
         LanHttpServer s = httpServer;
         if (s != null) s.broadcastWebSocketBinary(packet);
     }

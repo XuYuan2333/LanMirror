@@ -35,6 +35,8 @@ public sealed class PhoneConnection : IDisposable
     private readonly ConnectionCallbacks _cb;
     private readonly CancellationTokenSource _cts = new();
     private readonly VideoDecoder _decoder = new();
+    private readonly AudioDecoder _audioDecoder = new();
+    private readonly AudioPlayer? _audioOut;
 
     private readonly object _ctrlLock = new();
     private readonly Queue<string> _urgent = new();
@@ -59,12 +61,17 @@ public sealed class PhoneConnection : IDisposable
     public long DroppedFrames => Interlocked.Read(ref _droppedFrames);
     public long RttMs => Interlocked.Read(ref _rttMs);
     public string CaptureMode => _captureMode;
+    public string AudioRoute => _audioRoute;
+    public long AudioFrames => Interlocked.Read(ref _audioFrames);
+    public bool AudioReady => _audioDecoder.IsConfigured;
     public string LastError { get; private set; } = "";
     public bool Connected { get; private set; }
     public int VideoWidth => _videoWidth;
     public int VideoHeight => _videoHeight;
 
     private long _decodedFrames;
+    private long _audioFrames;
+    private volatile string _audioRoute = "";
     private long _droppedFrames;
     private long _rttMs = -1;
     private volatile string _captureMode = "";
@@ -86,13 +93,15 @@ public sealed class PhoneConnection : IDisposable
         return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(2) };
     }
 
-    public PhoneConnection(string host, int port, string codec, FramePool pool, ConnectionCallbacks cb)
+    public PhoneConnection(string host, int port, string codec, FramePool pool, ConnectionCallbacks cb,
+        AudioPlayer? audioOut = null)
     {
         _host = host;
         _port = port;
         _codec = codec;
         _pool = pool;
         _cb = cb;
+        _audioOut = audioOut;
         _decoder.Configure(codec == "hevc" ? "hevc" : codec == "av1" ? "av1" : "avc", 0, 0);
     }
 
@@ -122,6 +131,7 @@ public sealed class PhoneConnection : IDisposable
                 ReportStatus(failures == 0 ? "正在连接…" : "正在重连…");
                 lock (_ctrlLock) { _urgent.Clear(); _pendingMove = null; }
                 _csd = Array.Empty<byte>();
+                _audioRoute = "";
                 _needKey = true;
                 Interlocked.Exchange(ref _gotConfig, 0);
                 Interlocked.Exchange(ref _gotFrame, 0);
@@ -192,8 +202,9 @@ public sealed class PhoneConnection : IDisposable
         }
         finally
         {
-            // Safe decoder teardown: only this session loop touches the decoder.
+            // Safe decoder teardown: only this session loop touches the decoders.
             try { _decoder.Dispose(); } catch { }
+            try { _audioDecoder.Dispose(); } catch { }
         }
     }
 
@@ -261,7 +272,11 @@ public sealed class PhoneConnection : IDisposable
     {
         if (count < 10) return;
         byte b0 = data[0];
-        if ((b0 & 2) != 0) return; // audio packet, ignored by this lightweight client
+        if ((b0 & 2) != 0)
+        {
+            HandleAudio(data, count, b0);
+            return;
+        }
         bool key = (b0 & 1) != 0;
         long pts = 0;
         for (int i = 1; i <= 8; i++) pts = (pts << 8) | data[i];
@@ -336,6 +351,34 @@ public sealed class PhoneConnection : IDisposable
     }
 
     private string CodecName() => _codec == "hevc" ? "H.265" : _codec == "av1" ? "AV1" : "H.264";
+
+    private void HandleAudio(byte[] data, int count, byte b0)
+    {
+        int payloadOffset = 9;
+        int payloadLen = count - payloadOffset;
+        if (payloadLen <= 0) return;
+        // Bit0 marks the codec config; older phone builds also set it on audio
+        // keyframes, so only a short AudioSpecificConfig counts as config.
+        bool config = (b0 & 1) != 0 && payloadLen <= 8;
+        try
+        {
+            if (config)
+            {
+                byte[] csd = new byte[payloadLen];
+                Buffer.BlockCopy(data, payloadOffset, csd, 0, payloadLen);
+                if (_audioDecoder.Configure(csd)) _audioRoute = "on";
+                return;
+            }
+            if (!_audioDecoder.IsConfigured) return;
+            if (!_audioDecoder.Decode(data, payloadOffset, payloadLen, out IntPtr pcm, out int pcmBytes)) return;
+            Interlocked.Increment(ref _audioFrames);
+            _audioOut?.Enqueue(pcm, pcmBytes);
+        }
+        catch
+        {
+            // Audio is best-effort: never break the video pipeline because of it.
+        }
+    }
 
     private void HandleText(string text)
     {
@@ -479,6 +522,8 @@ public sealed class PhoneConnection : IDisposable
                     using var doc = JsonDocument.Parse(body);
                     if (doc.RootElement.TryGetProperty("captureMode", out var cm))
                         _captureMode = cm.GetString() ?? "";
+                    if (doc.RootElement.TryGetProperty("audioRoute", out var ar))
+                        _audioRoute = ar.GetString() ?? "";
                 }
             }
             catch { }

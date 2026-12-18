@@ -7,6 +7,8 @@ namespace LanMirrorClient.Native;
 internal static unsafe class Sdl2
 {
     public const uint SDL_INIT_VIDEO = 0x00000020;
+    public const uint SDL_INIT_AUDIO = 0x00000010;
+    public const ushort AUDIO_S16LSB = 0x8010;
     public const uint SDL_RENDERER_ACCELERATED = 0x00000002;
     public const int SDL_TEXTUREACCESS_STREAMING = 1;
     public const uint SDL_PIXELFORMAT_IYUV = 0x56555949; // 'IYUV'
@@ -101,6 +103,42 @@ internal static unsafe class Sdl2
 
     [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr SDL_GetError();
+
+    [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int SDL_InitSubSystem(uint flags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SDL_AudioSpec
+    {
+        public int freq;
+        public ushort format;
+        public byte channels;
+        public byte silence;
+        public ushort samples;
+        public ushort padding;
+        public uint size;
+        public IntPtr callback;
+        public IntPtr userdata;
+    }
+
+    [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern uint SDL_OpenAudioDevice(IntPtr device, int iscapture,
+        ref SDL_AudioSpec desired, out SDL_AudioSpec obtained, int allowed_changes);
+
+    [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void SDL_PauseAudioDevice(uint dev, int pause_on);
+
+    [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int SDL_QueueAudio(uint dev, IntPtr data, uint len);
+
+    [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern uint SDL_GetQueuedAudioSize(uint dev);
+
+    [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void SDL_ClearQueuedAudio(uint dev);
+
+    [DllImport("SDL2.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void SDL_CloseAudioDevice(uint dev);
 }
 
 internal static class User32
@@ -128,4 +166,29 @@ internal static class User32
 
     [DllImport("user32.dll")]
     public static extern bool ShowCursor(bool show);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X, Y; }
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern bool GetCursorPos(out POINT p);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr WindowFromPoint(POINT p);
+
+    [DllImport("user32.dll")]
+    public static extern bool ScreenToClient(IntPtr hWnd, ref POINT p);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+        int x, int y, int cx, int cy, uint flags);
 }

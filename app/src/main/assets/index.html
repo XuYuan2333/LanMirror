@@ -2480,8 +2480,10 @@ function markLive() {
   function enqueueAudioPacket(buffer) {
     var bytes = new Uint8Array(buffer);
     if (bytes.length < 10) return;
-    var config = (bytes[0] & 1) !== 0;
     var payload = bytes.subarray(9);
+    // Audio packets: bit0 = codec config, bit1 = audio. Older builds also set
+    // bit0 on audio keyframes, so require a short AudioSpecificConfig payload.
+    var config = (bytes[0] & 1) !== 0 && payload.length <= 8;
     var hi = ((bytes[1] << 24) | (bytes[2] << 16) | (bytes[3] << 8) | bytes[4]) >>> 0;
     var lo = ((bytes[5] << 24) | (bytes[6] << 16) | (bytes[7] << 8) | bytes[8]) >>> 0;
     var pts = hi * 4294967296 + lo;
