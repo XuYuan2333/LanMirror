@@ -326,7 +326,7 @@
     max-height: calc(100dvh - 204px);
     border-radius: 24px;
     background: #02050b;
-    cursor: crosshair;
+    cursor: default;
     touch-action: none;
     user-select: none;
     -webkit-user-select: none;
@@ -335,6 +335,18 @@
     opacity: 0;
     transition: opacity 0.25s ease;
   }
+
+  body[data-cursor="cross"] #screen,
+  body[data-cursor="cross"] #screenVideo,
+  body[data-cursor="cross"] #screenCanvas { cursor: crosshair; }
+  body[data-cursor="dot"] #screen,
+  body[data-cursor="dot"] #screenVideo,
+  body[data-cursor="dot"] #screenCanvas,
+  body[data-cursor="none"] #screen,
+  body[data-cursor="none"] #screenVideo,
+  body[data-cursor="none"] #screenCanvas { cursor: none; }
+  body.cursor-dragging,
+  body.cursor-dragging * { cursor: none !important; }
 
   #screenVideo {
     display: none;
@@ -461,6 +473,57 @@
     0% { transform: scale(0.32); opacity: 0.95; }
     100% { transform: scale(1.4); opacity: 0; }
   }
+
+  .virtual-cursor {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    z-index: 50;
+    display: none;
+    pointer-events: none;
+    will-change: transform;
+  }
+
+  .virtual-cursor.show { display: block; }
+
+  .virtual-cursor .vc-ring {
+    position: absolute;
+    left: -10px;
+    top: -10px;
+    width: 20px;
+    height: 20px;
+    box-sizing: border-box;
+    border-radius: 50%;
+    border: 1.8px solid rgba(255, 255, 255, 0.94);
+    background: rgba(5, 10, 18, 0.16);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(0, 0, 0, 0.32), 0 0 10px rgba(0, 0, 0, 0.28);
+    transition: width 0.07s ease, height 0.07s ease, left 0.07s ease, top 0.07s ease, border-color 0.07s ease, background 0.07s ease;
+  }
+
+  .virtual-cursor .vc-core {
+    position: absolute;
+    left: -2.5px;
+    top: -2.5px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #4ce8bd;
+    box-shadow: 0 0 0 1.2px rgba(0, 0, 0, 0.72), 0 0 7px rgba(76, 232, 189, 0.55);
+    transition: transform 0.07s ease;
+  }
+
+  .virtual-cursor.down .vc-ring {
+    left: -14px;
+    top: -14px;
+    width: 28px;
+    height: 28px;
+    border-color: #4ce8bd;
+    background: rgba(76, 232, 189, 0.16);
+  }
+
+  .virtual-cursor.down .vc-core { transform: scale(1.15); }
 
   .hint-line {
     flex: none;
@@ -817,6 +880,9 @@
     color: var(--accent-ink);
   }
 
+  #cursorGroup { display: flex; width: 100%; }
+  #cursorGroup button { flex: 1; padding: 0 6px; white-space: nowrap; }
+
   .bitrate-read {
     margin-left: auto;
     font-size: 13px;
@@ -1023,7 +1089,7 @@
   }
 </style>
 </head>
-<body>
+<body data-cursor="dot">
 <div class="app" id="app">
 
   <header class="topbar">
@@ -1198,6 +1264,17 @@
         </div>
       </div>
 
+      <div class="setting-block">
+        <div class="setting-label">鼠标指针 <span class="setting-value" id="cursorValue">触控圆点</span></div>
+        <div class="seg" id="cursorGroup" role="group" aria-label="鼠标指针样式">
+          <button type="button" data-cursor="dot">圆点</button>
+          <button type="button" data-cursor="cross">准星</button>
+          <button type="button" data-cursor="arrow">箭头</button>
+          <button type="button" data-cursor="none">隐藏</button>
+        </div>
+        <div class="setting-hint">圆点与隐藏模式会替换系统指针；拖动滑出画框时圆点仍会继续跟随。</div>
+      </div>
+
       <div class="settings-summary" id="settingsSummary"></div>
 
       <div class="modal-actions settings-actions">
@@ -1208,6 +1285,11 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <div class="virtual-cursor" id="virtualCursor" aria-hidden="true">
+    <span class="vc-ring"></span>
+    <span class="vc-core"></span>
+  </div>
 
   <div class="modal" id="textModal" role="dialog" aria-modal="true" aria-labelledby="textModalTitle">
     <div class="modal-card">
@@ -1273,6 +1355,10 @@
   var latencyValue = $('latencyValue');
   var latencyGroup = $('latencyGroup');
   var latencyButtons = latencyGroup ? latencyGroup.querySelectorAll('[data-latency]') : [];
+  var cursorValue = $('cursorValue');
+  var cursorGroup = $('cursorGroup');
+  var cursorButtons = cursorGroup ? cursorGroup.querySelectorAll('[data-cursor]') : [];
+  var virtualCursor = $('virtualCursor');
 
   var RES_LABEL = {
     '540': '流畅 540p',
@@ -1286,6 +1372,15 @@
   try {
     var lmSaved = localStorage.getItem('lm_latency_mode');
     if (lmSaved === 'auto' || lmSaved === 'ultra') savedLatencyMode = lmSaved;
+  } catch (err) {}
+
+  var CURSOR_LABEL = { dot: '触控圆点', cross: '精准十字', arrow: '系统箭头', none: '隐藏指针' };
+  var savedCursorStyle = 'dot';
+  try {
+    var lmCursorSaved = localStorage.getItem('lm_cursor_style');
+    if (lmCursorSaved === 'dot' || lmCursorSaved === 'cross' || lmCursorSaved === 'arrow' || lmCursorSaved === 'none') {
+      savedCursorStyle = lmCursorSaved;
+    }
   } catch (err) {}
 
   var state = {
@@ -1322,6 +1417,7 @@
     netProfile: null,
     autoToast: '',
     latencyMode: savedLatencyMode,
+    cursorStyle: savedCursorStyle,
     decodeLabel: '',
     recvToDrawMs: 0
   };
@@ -1404,18 +1500,12 @@
       btn.classList.toggle('on', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
-    Array.prototype.forEach.call(latencyButtons, function (btn) {
-    btn.addEventListener('click', function () {
-      var mode = btn.getAttribute('data-latency');
-      if (mode !== 'ultra' && mode !== 'auto') return;
-      if (mode === state.latencyMode) return;
-      state.latencyMode = mode;
-      try { localStorage.setItem('lm_latency_mode', mode); } catch (err) {}
-      renderSettings();
-      toast(mode === 'ultra' ? '已切换极速低延迟：优先 H.264 软解' : '已切换自动：硬解/现代编码优先', 1800);
-      if (state.live || state.connecting) startStream(false);
+    Array.prototype.forEach.call(cursorButtons, function (btn) {
+      var on = btn.getAttribute('data-cursor') === state.cursorStyle;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
-  });
+    if (cursorValue) cursorValue.textContent = CURSOR_LABEL[state.cursorStyle] || '触控圆点';
 
   Array.prototype.forEach.call(bitrateModeButtons, function (btn) {
       var on = btn.getAttribute('data-bmode') === (auto ? 'auto' : 'manual');
@@ -4189,6 +4279,37 @@ function markLive() {
   // Touch / mouse mapping
   // ------------------------------------------------------------------
 
+  function isSurfaceNode(node) {
+    return node === screenEl || node === videoEl || node === canvasEl;
+  }
+
+  function positionVirtualCursor(clientX, clientY) {
+    if (!virtualCursor) return;
+    virtualCursor.style.transform = 'translate3d(' + clientX + 'px,' + clientY + 'px,0)';
+  }
+
+  function hideVirtualCursor() {
+    if (virtualCursor) virtualCursor.classList.remove('show', 'down');
+    document.body.classList.remove('cursor-dragging');
+  }
+
+  function applyCursorStyle() {
+    document.body.setAttribute('data-cursor', state.cursorStyle);
+    if (state.cursorStyle !== 'dot') hideVirtualCursor();
+  }
+
+  function updateVirtualCursor(event) {
+    if (state.cursorStyle !== 'dot' || !virtualCursor) return;
+    if (event.pointerType && event.pointerType !== 'mouse') return;
+    if (!activePointer && !isSurfaceNode(event.target)) {
+      if (virtualCursor.classList.contains('show')) hideVirtualCursor();
+      return;
+    }
+    positionVirtualCursor(event.clientX, event.clientY);
+    if (!virtualCursor.classList.contains('show')) virtualCursor.classList.add('show');
+    virtualCursor.classList.toggle('down', !!activePointer);
+  }
+
   function spawnRipple(clientX, clientY) {
     var rect = rippleLayer.getBoundingClientRect();
     var ripple = document.createElement('div');
@@ -4406,6 +4527,22 @@ function markLive() {
     var pointer = activePointer;
     activePointer = null;
     stage.classList.remove('dragging');
+    if (virtualCursor && state.cursorStyle === 'dot') {
+      virtualCursor.classList.remove('down');
+      document.body.classList.remove('cursor-dragging');
+      if (event && event.pointerType === 'mouse' && typeof event.clientX === 'number') {
+        var endTarget = null;
+        try { endTarget = document.elementFromPoint(event.clientX, event.clientY); } catch (err) {}
+        if (isSurfaceNode(endTarget)) {
+          positionVirtualCursor(event.clientX, event.clientY);
+          virtualCursor.classList.add('show');
+        } else {
+          virtualCursor.classList.remove('show');
+        }
+      } else {
+        virtualCursor.classList.remove('show');
+      }
+    }
     try {
       if (pointer.el && pointer.el.hasPointerCapture && pointer.el.hasPointerCapture(pointer.id)) {
         pointer.el.releasePointerCapture(pointer.id);
@@ -4483,6 +4620,11 @@ function markLive() {
         lastClientY: event.clientY
       };
       try { el.setPointerCapture(event.pointerId); } catch (err) {}
+      if (state.cursorStyle === 'dot' && event.pointerType === 'mouse' && virtualCursor) {
+        document.body.classList.add('cursor-dragging');
+        virtualCursor.classList.add('show', 'down');
+        positionVirtualCursor(event.clientX, event.clientY);
+      }
       if (isDirectTouchMode()) {
         // Direct scrcpy touch: press immediately on mouse down, like the
         // native client. Taps and drag starts no longer wait for pointerup or
@@ -4504,6 +4646,15 @@ function markLive() {
   bindSurface(screenEl);
   bindSurface(videoEl);
   bindSurface(canvasEl);
+
+  function onCursorPointerMove(event) {
+    if (event.pointerType === 'mouse') updateVirtualCursor(event);
+  }
+  window.addEventListener('pointermove', onCursorPointerMove, { capture: true, passive: true });
+  window.addEventListener('pointerrawupdate', onCursorPointerMove, { capture: true, passive: true });
+  document.addEventListener('mouseleave', function () {
+    if (!activePointer) hideVirtualCursor();
+  });
 
   // Track the active gesture at window level so dragging past the phone
   // frame, onto the toolbar or outside the element still stays captured.
@@ -4529,6 +4680,7 @@ function markLive() {
   }, true);
   window.addEventListener('blur', function () {
     if (activePointer) finishPointer(null, true);
+    hideVirtualCursor();
   });
 
   // ------------------------------------------------------------------
@@ -4589,6 +4741,31 @@ function markLive() {
     });
   });
 
+  Array.prototype.forEach.call(latencyButtons, function (btn) {
+    btn.addEventListener('click', function () {
+      var mode = btn.getAttribute('data-latency');
+      if (mode !== 'ultra' && mode !== 'auto') return;
+      if (mode === state.latencyMode) return;
+      state.latencyMode = mode;
+      try { localStorage.setItem('lm_latency_mode', mode); } catch (err) {}
+      renderSettings();
+      toast(mode === 'ultra' ? '已切换极速：H.264 优先 · 硬解优先' : '已切换自动：现代编码优先 · 硬解优先', 1800);
+      if (state.live || state.connecting) startStream(false);
+    });
+  });
+
+  Array.prototype.forEach.call(cursorButtons, function (btn) {
+    btn.addEventListener('click', function () {
+      var style = btn.getAttribute('data-cursor');
+      if (!CURSOR_LABEL[style] || style === state.cursorStyle) return;
+      state.cursorStyle = style;
+      try { localStorage.setItem('lm_cursor_style', style); } catch (err) {}
+      applyCursorStyle();
+      renderSettings();
+      toast('鼠标指针：' + CURSOR_LABEL[style], 1600);
+    });
+  });
+
   Array.prototype.forEach.call(fpsChips, function (btn) {
     btn.addEventListener('click', function () {
       if (settingsBusy) return;
@@ -4637,8 +4814,13 @@ function markLive() {
     if (latencyChanged) {
       state.latencyMode = 'ultra';
       try { localStorage.setItem('lm_latency_mode', 'ultra'); } catch (err) {}
-      renderSettings();
     }
+    if (state.cursorStyle !== 'dot') {
+      state.cursorStyle = 'dot';
+      try { localStorage.setItem('lm_cursor_style', 'dot'); } catch (err) {}
+      applyCursorStyle();
+    }
+    renderSettings();
     sendConfig({
       resolution: RECOMMENDED.resolution,
       fps: RECOMMENDED.fps,
@@ -4807,6 +4989,7 @@ function markLive() {
   // Boot
   // ------------------------------------------------------------------
 
+  applyCursorStyle();
   renderSettings();
   updateMeta();
   refreshPill();

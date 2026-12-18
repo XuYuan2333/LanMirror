@@ -1,10 +1,10 @@
-# 局域网投屏（LanMirror）v4.8.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.9.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑只用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
-- 安装包：`dist/LanMirror-v4.8.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.9.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.8.0（versionCode 40，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.9.0（versionCode 41，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -12,7 +12,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.8.0`（Android APK、Windows 轻客户端 zip、源码包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.9.0`（Android APK、Windows 轻客户端 zip、源码包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -48,6 +48,16 @@
 
 
 
+
+## v4.9.0：可切换的鼠标指针样式
+
+- **新增「鼠标指针」设置**（画面设置 → 鼠标指针），四档可选并自动保存到浏览器本地：
+  - **圆点（默认）**：隐藏系统指针，改为 20 px 高对比圆环 + 薄荷绿中心点；按下时圆环放大高亮，兼顾触控位置与拖动反馈。
+  - **准星**：保留原精准十字指针。
+  - **箭头**：系统默认箭头指针。
+  - **隐藏**：仅保留点击波纹，适合录屏或纯观看。
+- **圆点指针低延迟跟随**：同时监听 `pointermove` 与 Chromium 的 `pointerrawupdate`，只用 `transform: translate3d()` 更新位置，不触发排版；拖动滑出手机画框时圆点会继续跟随鼠标，直到松手才恢复系统指针。
+- **顺手修复**：把流畅策略按钮的点击监听从 `renderSettings()` 中移出，避免设置面板每刷新一次就重复绑定一次监听器；按钮提示文案同步为「硬解优先」。
 
 ## v4.8.0：参考 MoonlightWeb 改为硬解优先的双模式
 
