@@ -56,6 +56,11 @@ public final class LanHttpServer {
      */
     public static final class WebSocketClient {
         private static final int MAX_CONTROL_QUEUE = 64;
+        // Audio rides in its own tiny queue: it must never be counted as a video
+        // key frame, never be dropped by the video GOP trimming, and never wait
+        // behind a large video backlog. ~16 AAC frames (~340 ms at 48 kHz).
+        private static final int MAX_AUDIO_PACKETS = 16;
+        private static final long AUDIO_BUDGET_BYTES = 24 * 1024L;
 
         private static final class Outgoing {
             final byte[] frame;
@@ -80,16 +85,19 @@ public final class LanHttpServer {
         private final Object lock = new Object();
         private final ArrayDeque<Outgoing> controlQueue = new ArrayDeque<>();
         private final ArrayDeque<Outgoing> videoQueue = new ArrayDeque<>();
+        private final ArrayDeque<Outgoing> audioQueue = new ArrayDeque<>();
         private final Thread writerThread;
         private volatile boolean open = true;
         private boolean writerDone = false;
         private boolean waitingForKey = false;
         private long videoBytes = 0;
         private int videoKeys = 0;
+        private long audioBytes = 0;
         private volatile long baseBudgetBytes = 4_000_000L;
         private volatile long budgetBytes = 4_000_000L;
-        // WebCodecs clients decode with zero internal buffering: keep at most one
-        // GOP in flight and jump to the newest keyframe instead of building a lag.
+        // WebCodecs clients decode with zero internal buffering: keep at most
+        // one short window of video in flight and resync at the newest keyframe
+        // instead of building a lag.
         private final boolean lowLatency;
         private volatile boolean lowProfile;
 
@@ -105,12 +113,16 @@ public final class LanHttpServer {
         }
 
         private void updateBudget() {
+            // baseBudgetBytes is expressed in "legacy MSE" terms (~0.9-1.2 s of
+            // stream). Low-latency clients get a jitter-tolerant ~250 ms window:
+            // tight enough for low delay, wide enough that a short Wi-Fi stall
+            // does not immediately drop a whole GOP and stall waiting for an IDR.
             if (!lowLatency) {
                 budgetBytes = baseBudgetBytes;
             } else if (lowProfile) {
-                budgetBytes = Math.max(100_000L, baseBudgetBytes / 14);
+                budgetBytes = Math.max(80_000L, Math.round(baseBudgetBytes * 0.2));
             } else {
-                budgetBytes = Math.max(180_000L, baseBudgetBytes / 8);
+                budgetBytes = Math.max(120_000L, Math.round(baseBudgetBytes * 0.3));
             }
         }
 
@@ -144,8 +156,26 @@ public final class LanHttpServer {
         public void sendBinary(byte[] payload) {
             if (!isOpen() || payload == null || payload.length == 0) return;
             byte[] frame = encodeFrame(0x2, payload, 0, payload.length);
+            if ((payload[0] & 2) != 0) {
+                enqueueAudioFrame(frame);
+                return;
+            }
             boolean keyframe = (payload[0] & 1) != 0;
             enqueueVideoFrame(frame, keyframe);
+        }
+
+        void enqueueAudioFrame(byte[] frame) {
+            synchronized (lock) {
+                if (!open) return;
+                audioQueue.addLast(new Outgoing(frame, false));
+                audioBytes += frame.length;
+                while (audioQueue.size() > MAX_AUDIO_PACKETS || audioBytes > AUDIO_BUDGET_BYTES) {
+                    Outgoing old = audioQueue.pollFirst();
+                    if (old == null) break;
+                    audioBytes -= old.frame.length;
+                }
+                lock.notifyAll();
+            }
         }
 
         void enqueueControlFrame(byte[] frame) {
@@ -171,25 +201,32 @@ public final class LanHttpServer {
                 videoBytes += frame.length;
                 if (keyframe) videoKeys++;
                 if (lowLatency) {
-                    // Keep only the freshest GOP: while two keyframes are queued,
-                    // everything before the newer one is stale (>1 keyframe of lag)
-                    // and can be dropped without breaking decoder references.
-                    while (videoKeys >= 2 && videoBytes > budgetBytes) {
+                    // Keep only the freshest GOP. "backlog" excludes the frame
+                    // that was just encoded: a large IDR on its own is normal
+                    // output, not client backpressure (counting it used to
+                    // trigger resetVideo -> new IDR -> resetVideo loops).
+                    long backlog = videoBytes - frame.length;
+                    while (videoKeys >= 2 && backlog > budgetBytes) {
                         Outgoing first = videoQueue.pollFirst();
+                        if (first == null) break;
                         videoBytes -= first.frame.length;
                         if (first.key) videoKeys--;
                         while (!videoQueue.isEmpty() && !videoQueue.peekFirst().key) {
                             Outgoing o = videoQueue.pollFirst();
                             videoBytes -= o.frame.length;
                         }
+                        // Never drop the newest frame (the one just added).
+                        if (videoQueue.size() <= 1) break;
+                        backlog = videoBytes - frame.length;
                     }
-                    // A soft overage asks for a fresh IDR immediately, while the
-                    // current GOP keeps flowing. Only a severe backlog is dropped.
-                    if (videoBytes > budgetBytes) requestKey = true;
+                    // Still behind with a single GOP: ask for a fresh IDR so the
+                    // next key frame lets us jump forward without a mid-GOP hole.
+                    backlog = videoBytes - frame.length;
+                    if (backlog > budgetBytes) requestKey = true;
                     long hardLimit = lowProfile
-                            ? Math.max(240_000L, budgetBytes * 2)
-                            : Math.max(500_000L, budgetBytes * 3);
-                    if (videoBytes > hardLimit) {
+                            ? Math.max(260_000L, budgetBytes * 2)
+                            : Math.max(480_000L, budgetBytes * 3);
+                    if (backlog > hardLimit) {
                         if (keyframe) {
                             // Never discard the only/newest IDR merely because it
                             // is larger than the budget: drop everything older.
@@ -262,8 +299,10 @@ public final class LanHttpServer {
                 if (!open) return;
                 open = false;
                 videoQueue.clear();
+                audioQueue.clear();
                 videoBytes = 0;
                 videoKeys = 0;
+                audioBytes = 0;
                 // Let queued config/error text reach the browser first.
                 controlQueue.addLast(new Outgoing(frame, true));
                 lock.notifyAll();
@@ -275,8 +314,10 @@ public final class LanHttpServer {
                 open = false;
                 controlQueue.clear();
                 videoQueue.clear();
+                audioQueue.clear();
                 videoBytes = 0;
                 videoKeys = 0;
+                audioBytes = 0;
                 lock.notifyAll();
             }
             closeSocketQuietly();
@@ -296,12 +337,16 @@ public final class LanHttpServer {
                 while (true) {
                     Outgoing item;
                     synchronized (lock) {
-                        while (controlQueue.isEmpty() && videoQueue.isEmpty()) {
+                        while (controlQueue.isEmpty() && audioQueue.isEmpty() && videoQueue.isEmpty()) {
                             if (!open) return;
                             lock.wait();
                         }
+                        // Control first, then audio (tiny, time-critical), then video.
                         if (!controlQueue.isEmpty()) {
                             item = controlQueue.pollFirst();
+                        } else if (!audioQueue.isEmpty()) {
+                            item = audioQueue.pollFirst();
+                            if (item != null) audioBytes -= item.frame.length;
                         } else {
                             item = videoQueue.pollFirst();
                             if (item != null) {
@@ -322,8 +367,10 @@ public final class LanHttpServer {
                     writerDone = true;
                     controlQueue.clear();
                     videoQueue.clear();
+                    audioQueue.clear();
                     videoBytes = 0;
                     videoKeys = 0;
+                    audioBytes = 0;
                     lock.notifyAll();
                 }
                 closeSocketQuietly();
@@ -479,6 +526,14 @@ public final class LanHttpServer {
     public void broadcastWebSocketBinary(byte[] payload) {
         if (payload == null || payload.length == 0 || wsClients.isEmpty()) return;
         byte[] frame = encodeFrame(0x2, payload, 0, payload.length);
+        if ((payload[0] & 2) != 0) {
+            // Audio packets (bit1) have their own queue: they are never
+            // treated as video key frames and never trimmed with video GOPs.
+            for (WebSocketClient client : wsClients) {
+                client.enqueueAudioFrame(frame);
+            }
+            return;
+        }
         boolean keyframe = (payload[0] & 1) != 0;
         for (WebSocketClient client : wsClients) {
             client.enqueueVideoFrame(frame, keyframe);

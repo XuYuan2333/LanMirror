@@ -377,6 +377,25 @@
   .stage.has-frame #screenVideo,
   .stage.has-frame #screenCanvas { opacity: 1; }
 
+  /* While the canvas presents (WebCodecs or rotated MSE), keep the <video>
+     element in the render tree (tiny, hidden behind the canvas) instead of
+     display:none: Chromium can defer decoding for a display:none video, which
+     made rotated MSE playback freeze. */
+  .stage.wc-mode #screenVideo {
+    display: block;
+    position: absolute;
+    left: 7px;
+    top: 7px;
+    width: 2px;
+    height: 2px;
+    min-width: 0;
+    max-width: none;
+    max-height: none;
+    opacity: 0.01;
+    pointer-events: none;
+    border-radius: 0;
+  }
+
   .overlay {
     position: absolute;
     inset: 7px;
@@ -1318,6 +1337,7 @@
   var canvasCtx = null;
   var decodedW = 0, decodedH = 0;
   var msePresentRaf = 0;
+  var msePresentKind = '';
   var wcFailed = {};
   var ovTitle = $('ovTitle');
   var ovSub = $('ovSub');
@@ -2110,6 +2130,19 @@ function markLive() {
     player.queueBytes = 0;
     player.queueKeys = 0;
     if (player.recvByPts) player.recvByPts = {};
+    if (player.presentRaf) {
+      try { cancelAnimationFrame(player.presentRaf); } catch (err) {}
+      player.presentRaf = 0;
+    }
+    if (player.pendingFrame) {
+      try { player.pendingFrame.close(); } catch (err) {}
+      player.pendingFrame = null;
+    }
+    if (player.lastFrame) {
+      try { player.lastFrame.close(); } catch (err) {}
+      player.lastFrame = null;
+    }
+    if (state.wcPlayer === player) state.wcPlayer = null;
   }
 
   function resetVideoElement() {
@@ -2341,21 +2374,193 @@ function markLive() {
     }
   }
 
-  // ---------------- audio (AAC in fMP4 via MSE) ----------------
-  var audioPlayer = null;
-  var audioEl = null;
+  // ---------------- audio: WebCodecs AAC + WebAudio (low latency) ----------------
+  // Primary path: AudioDecoder(AAC-LC) -> AudioBufferSourceNode scheduling. It
+  // avoids MSE's deep buffering and plays straight through the AudioContext
+  // (unlocked by any user gesture). Browsers without WebCodecs audio (or where
+  // the platform AAC decoder is missing) fall back to AAC in fMP4 via MSE.
+  var audioCtx = null;
+  var audioPlayer = null;   // active sink: {kind:'webaudio'|'mse', ...}
+  var audioProbe = null;    // pending WebCodecs AudioDecoder capability probe
+  var mseAudioEl = null;
+  var webAudioUnavailable = false;
+  var audioUnlockHinted = false;
+
+  var AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+  function aacParamsFromAsc(csd) {
+    // AudioSpecificConfig: 5 bits object type, 4 bits sample-rate index, 4 bits channels.
+    if (!csd || csd.length < 2) return { sampleRate: 48000, channels: 2 };
+    var freqIdx = ((csd[0] & 0x07) << 1) | ((csd[1] >> 7) & 1);
+    var ch = (csd[1] >> 3) & 0x0F;
+    return {
+      sampleRate: AAC_RATES[freqIdx] || 48000,
+      channels: ch >= 1 && ch <= 8 ? ch : 2
+    };
+  }
+
+  function ensureAudioContext() {
+    if (audioCtx) return audioCtx;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try { audioCtx = new AC({ latencyHint: 'interactive' }); }
+      catch (err) { audioCtx = new AC(); }
+    } catch (err) { audioCtx = null; }
+    return audioCtx;
+  }
+
+  function resumeAudioContext() {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') {
+      try { audioCtx.resume().catch(function () {}); } catch (err) {}
+    }
+  }
+
+  function resumeMseAudio() {
+    if (mseAudioEl && mseAudioEl.paused) {
+      try { var pr = mseAudioEl.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (err) {}
+    }
+  }
+
+  // Any click / key press unlocks audio playback (Chrome's autoplay policy).
+  function onAudioGesture() { resumeAudioContext(); resumeMseAudio(); }
+  window.addEventListener('pointerdown', onAudioGesture, true);
+  window.addEventListener('keydown', onAudioGesture, true);
+  window.addEventListener('touchstart', onAudioGesture, true);
+
+  function onDecodedAudio(sink, ad) {
+    if (sink.closed) { try { ad.close(); } catch (err) {} return; }
+    try {
+      var frames = ad.numberOfFrames, chs = ad.numberOfChannels, sr = ad.sampleRate;
+      var ctx = sink.ctx;
+      if (ctx.state !== 'running') {
+        resumeAudioContext();
+        if (!audioUnlockHinted) {
+          audioUnlockHinted = true;
+          toast('点击页面任意位置后开启电脑声音', 3200);
+        }
+        sink.dropped++;
+        return;
+      }
+      var now = ctx.currentTime;
+      var dur = frames / sr;
+      // Rebase when starting, after an underrun, or after a big stall (>450ms
+      // backlog): audio always resumes near "now + one small output lead".
+      if (sink.nextTime < now - 0.02 || sink.nextTime > now + 0.45) sink.nextTime = now + 0.045;
+      var buf = ctx.createBuffer(chs, frames, sr);
+      var fmt = ad.format;
+      if (fmt === 'f32-planar') {
+        for (var c = 0; c < chs; c++) {
+          var out = new Float32Array(frames);
+          try { ad.copyTo(out, { planeIndex: c }); }
+          catch (e1) { try { ad.copyTo(out, { planeIndex: c, format: 'f32-planar' }); } catch (e2) {} }
+          buf.getChannelData(c).set(out);
+        }
+      } else if (fmt === 'f32') {
+        var inter = new Float32Array(frames * chs);
+        try { ad.copyTo(inter, { planeIndex: 0 }); }
+        catch (e3) { try { ad.copyTo(inter, { planeIndex: 0, format: 'f32' }); } catch (e4) {} }
+        for (var cc = 0; cc < chs; cc++) {
+          var dst = buf.getChannelData(cc);
+          for (var i = 0; i < frames; i++) dst[i] = inter[i * chs + cc];
+        }
+      } else {
+        for (var pc = 0; pc < chs; pc++) {
+          var conv = new Float32Array(frames);
+          try { ad.copyTo(conv, { planeIndex: pc, format: 'f32-planar' }); } catch (e5) {}
+          buf.getChannelData(pc).set(conv);
+        }
+      }
+      var src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(sink.nextTime);
+      sink.nextTime += dur;
+      sink.frames++;
+      sink.playedMs += dur * 1000;
+    } catch (err) {
+      sink.errors++;
+      sink.lastErr = String(err && err.message ? err.message : err);
+    } finally {
+      try { ad.close(); } catch (err) {}
+    }
+  }
+
+  function createWebAudioAac(csd, sig) {
+    var ctx = ensureAudioContext();
+    if (!ctx) return null;
+    var p = aacParamsFromAsc(csd);
+    var sink = {
+      kind: 'webaudio', sig: sig, closed: false, ctx: ctx, decoder: null,
+      frames: 0, dropped: 0, errors: 0, playedMs: 0, nextTime: 0, lastErr: ''
+    };
+    try {
+      sink.decoder = new AudioDecoder({
+        output: function (ad) { onDecodedAudio(sink, ad); },
+        error: function (err) {
+          sink.lastErr = String(err && err.message ? err.message : err);
+          sink.errors++;
+          if (!sink.closed) {
+            webAudioUnavailable = true;
+            var wasCurrent = audioPlayer === sink;
+            try { sink.decoder.close(); } catch (e0) {}
+            sink.closed = true;
+            if (wasCurrent) { audioPlayer = null; startMseAudio(csd); }
+          }
+        }
+      });
+      sink.decoder.configure({
+        codec: 'mp4a.40.2',
+        sampleRate: p.sampleRate,
+        numberOfChannels: p.channels,
+        description: csd,
+        optimizeForLatency: true
+      });
+    } catch (err) {
+      sink.lastErr = String(err && err.message ? err.message : err);
+      return null;
+    }
+    return sink;
+  }
+
+  function sinkPushPacket(sink, pts, payload) {
+    if (!sink || sink.closed || sink.kind !== 'webaudio' || !sink.decoder) return;
+    if (sink.decoder.state !== 'configured') return;
+    // AAC-LC at 96 kbps is ~46 frames/s; >16 queued means the decode thread is
+    // behind, so skip ahead instead of building latency.
+    if (sink.decoder.decodeQueueSize > 16) { sink.dropped++; return; }
+    try {
+      sink.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: pts, data: payload }));
+    } catch (err) {
+      sink.errors++;
+      sink.lastErr = String(err && err.message ? err.message : err);
+    }
+  }
 
   function au16(v) { return new Uint8Array([(v >>> 8) & 255, v & 255]); }
   function auStr(t) { return new Uint8Array([t.charCodeAt(0), t.charCodeAt(1), t.charCodeAt(2), t.charCodeAt(3)]); }
+  function soundHandlerName() {
+    var sName = 'SoundHandler';
+    var out = new Uint8Array(sName.length + 1);
+    for (var i = 0; i < sName.length; i++) out[i] = sName.charCodeAt(i);
+    return out;
+  }
 
   function buildAudioInit(csd) {
-    var dcd = concatBytes([u8(0x40), u8(0x15), u32(0), u32(96000), u32(96000)]);
-    var dec = concatBytes([u8(0x04), u8(13 + csd.length), dcd, u8(0x05), u8(csd.length), csd]);
+    var p = aacParamsFromAsc(csd);
+    // DecoderConfigDescriptor: objectType=0x40 (AAC-LC), streamType=0x15,
+    // bufferSizeDB (3 bytes), maxBitrate, avgBitrate.
+    var dcd = concatBytes([u8(0x40), u8(0x15), u8(0), u8(0), u8(0), u32(96000), u32(96000)]);
+    // DecoderConfigDescriptor length counts its own payload: DCD body(13)
+    // + DecoderSpecificInfo header(2) + ASC bytes.
+    var dec = concatBytes([u8(0x04), u8(15 + csd.length), dcd, u8(0x05), u8(csd.length), csd]);
     var es = concatBytes([au16(2), u8(0), dec, u8(0x06), u8(1), u8(0x02)]);
     var esds = fullBox('esds', 0, 0, [u8(0x03), u8(es.length), es]);
     var mp4a = box('mp4a', [
       new Uint8Array(6), au16(1), new Uint8Array(8),
-      au16(2), au16(16), au16(0), au16(0), u32(48000 << 16), esds
+      au16(p.channels), au16(16), au16(0), au16(0), u32(p.sampleRate << 16), esds,
+      box('btrt', [u32(0), u32(96000), u32(96000)])
     ]);
     var stsd = fullBox('stsd', 0, 0, [u32(1), mp4a]);
     var stbl = box('stbl', [stsd,
@@ -2367,7 +2572,9 @@ function markLive() {
       box('dinf', [fullBox('dref', 0, 0, [u32(1), fullBox('url ', 0, 1, [])])]), stbl]);
     var mdia = box('mdia', [
       fullBox('mdhd', 0, 0, [u32(0), u32(0), u32(1000000), u32(0), au16(0x55c4), au16(0)]),
-      fullBox('hdlr', 0, 0, [u32(0), auStr('soun'), new Uint8Array(12), auStr('soun')]),
+      // hdlr name must be a NUL-terminated string: Chrome's MP4 parser
+      // rejects the init segment when the 4-byte handler name is not terminated.
+      fullBox('hdlr', 0, 0, [u32(0), auStr('soun'), new Uint8Array(12), soundHandlerName()]),
       minf]);
     var trak = box('trak', [
       fullBox('tkhd', 0, 7, [u32(0), u32(0), u32(2), u32(0), u32(0),
@@ -2393,55 +2600,82 @@ function markLive() {
   }
 
   function teardownAudio() {
+    audioProbe = null;
     var ap = audioPlayer;
     audioPlayer = null;
     if (ap) {
       ap.closed = true;
+      try { if (ap.decoder) ap.decoder.close(); } catch (err) {}
       try { if (ap.timer) clearInterval(ap.timer); } catch (err) {}
       try { if (ap.url) URL.revokeObjectURL(ap.url); } catch (err) {}
     }
-    if (audioEl) {
-      try { audioEl.pause(); } catch (err) {}
-      try { audioEl.removeAttribute('src'); audioEl.load(); } catch (err) {}
-      audioEl = null;
+    if (mseAudioEl) {
+      try { mseAudioEl.pause(); } catch (err) {}
+      try { mseAudioEl.removeAttribute('src'); mseAudioEl.load(); } catch (err) {}
+      mseAudioEl = null;
     }
   }
 
-  function startAudioPlayer(csd) {
-    var sig = '';
-    for (var i = 0; i < csd.length; i++) sig += csd[i] + ',';
-    if (audioPlayer && !audioPlayer.closed && audioPlayer.sig === sig) return;
+  function pumpMseAudio(ap) {
+    if (ap.closed || !ap.sb || ap.sb.updating || ap.appending) return;
+    while (ap.queue.length > 0) {
+      var item = ap.queue.shift();
+      var dur = ap.lastPts == null ? 21333 : Math.max(1000, Math.min(100000, item.pts - ap.lastPts));
+      ap.lastPts = item.pts;
+      var seg;
+      try { seg = buildAudioSegment(ap.seq++, item.pts, dur, item.payload); } catch (err) { continue; }
+      ap.appending = true;
+      ap.appends++;
+      try { ap.sb.appendBuffer(seg); } catch (err) { ap.appending = false; ap.appendErrors++; ap.appendErr = String(err && err.message ? err.message : err); }
+      return;
+    }
+  }
+
+  function enqueueMseAudioPacket(ap, pts, payload) {
+    ap.inPackets = (ap.inPackets || 0) + 1;
+    if (ap.queue.length > 40) ap.queue.splice(0, ap.queue.length - 20);
+    ap.queue.push({ pts: pts, payload: payload });
+    pumpMseAudio(ap);
+  }
+
+  function startMseAudio(csd) {
+    if (audioPlayer && audioPlayer.kind === 'mse' && !audioPlayer.closed) return;
     teardownAudio();
     if (!window.MediaSource || !MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')) return;
+    var sig = '';
+    for (var i = 0; i < csd.length; i++) sig += csd[i] + ',';
     var ms = new MediaSource();
     var url = URL.createObjectURL(ms);
-    audioEl = new Audio();
-    audioEl.src = url;
-    audioEl.autoplay = true;
-    var ap = { closed: false, ms: ms, url: url, sb: null, sig: sig,
-      queue: [], appending: false, seq: 1, lastPts: null, timer: null };
+    var el = new Audio();
+    mseAudioEl = el;
+    el.src = url;
+    el.autoplay = true;
+    el.preload = 'auto';
+    var ap = { kind: 'mse', closed: false, ms: ms, url: url, sb: null, sig: sig,
+      queue: [], appending: false, seq: 1, lastPts: null, timer: null, frames: 0,
+      inPackets: 0, appends: 0, appendErrors: 0 };
     audioPlayer = ap;
     ms.addEventListener('sourceopen', function () {
-      if (ap.closed) return;
+      if (ap.closed || ap.sb) return;
       try {
         var sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
         ap.sb = sb;
         try { sb.mode = 'segments'; } catch (err) {}
-        sb.addEventListener('updateend', function () { ap.appending = false; pumpAudio(ap); });
+        sb.addEventListener('updateend', function () { ap.appending = false; pumpMseAudio(ap); });
         ap.appending = true;
         sb.appendBuffer(buildAudioInit(csd));
       } catch (err) { teardownAudio(); }
     });
     ap.timer = setInterval(function () {
-      if (ap.closed || !ap.sb || !audioEl) return;
+      if (ap.closed || !ap.sb || !mseAudioEl) return;
       try {
-        var b = audioEl.buffered;
+        var b = mseAudioEl.buffered;
         if (!b || b.length === 0) return;
         var end = b.end(b.length - 1);
-        var ct = audioEl.currentTime;
+        var ct = mseAudioEl.currentTime;
         var lag = end - ct;
         if (ct < b.start(0) - 0.02 || lag > 0.35) {
-          audioEl.currentTime = Math.max(b.start(0), end - 0.03);
+          mseAudioEl.currentTime = Math.max(b.start(0), end - 0.03);
           return;
         }
         var rate = 1.0;
@@ -2452,28 +2686,62 @@ function markLive() {
           if (diff > 0.12) rate = Math.max(rate, 1.12);
           else if (diff < -0.12) rate = Math.min(rate, 0.92);
         }
-        audioEl.playbackRate = rate;
-        if (audioEl.paused) audioEl.play().catch(function () {});
+        mseAudioEl.playbackRate = rate;
+        if (mseAudioEl.paused) {
+          resumeMseAudio();
+          if (mseAudioEl.paused && mseAudioEl.readyState >= 2 && !audioUnlockHinted) {
+            audioUnlockHinted = true;
+            toast('点击页面任意位置后开启电脑声音', 3200);
+          }
+        }
         var start = b.start(0);
         if (ct - start > 2 && !ap.sb.updating && !ap.appending) {
           try { ap.sb.remove(start, ct - 1); } catch (err) {}
         }
       } catch (err) {}
     }, 150);
-    audioEl.play().catch(function () {});
+    try { var pr = el.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (err) {}
   }
 
-  function pumpAudio(ap) {
-    if (ap.closed || !ap.sb || ap.sb.updating || ap.appending) return;
-    while (ap.queue.length > 0) {
-      var item = ap.queue.shift();
-      var dur = ap.lastPts == null ? 21333 : Math.max(1000, Math.min(100000, item.pts - ap.lastPts));
-      ap.lastPts = item.pts;
-      var seg;
-      try { seg = buildAudioSegment(ap.seq++, item.pts, dur, item.payload); } catch (err) { continue; }
-      ap.appending = true;
-      try { ap.sb.appendBuffer(seg); } catch (err) { ap.appending = false; }
-      return;
+  function handleAudioConfig(csdBytes) {
+    var csd = new Uint8Array(csdBytes.length);
+    csd.set(csdBytes);
+    var sig = '';
+    for (var i = 0; i < csd.length; i++) sig += csd[i] + ',';
+    if (audioPlayer && !audioPlayer.closed && audioPlayer.sig === sig) return;
+    if (audioProbe && audioProbe.sig === sig) return;
+    teardownAudio();
+    if (window.AudioDecoder && !webAudioUnavailable) {
+      var probe = { sig: sig, csd: csd, queue: [], closed: false };
+      audioProbe = probe;
+      var p = aacParamsFromAsc(csd);
+      var cfg = { codec: 'mp4a.40.2', sampleRate: p.sampleRate, numberOfChannels: p.channels, description: csd };
+      try {
+        AudioDecoder.isConfigSupported(cfg).then(function (res) {
+          if (audioProbe !== probe || probe.closed) return;
+          audioProbe = null;
+          if (res && res.supported) {
+            var sink = createWebAudioAac(csd, sig);
+            if (sink) {
+              audioPlayer = sink;
+              var q = probe.queue;
+              probe.queue = [];
+              for (var k = 0; k < q.length; k++) sinkPushPacket(sink, q[k].pts, q[k].payload);
+              return;
+            }
+          }
+          startMseAudio(csd);
+        }).catch(function () {
+          if (audioProbe !== probe || probe.closed) return;
+          audioProbe = null;
+          startMseAudio(csd);
+        });
+      } catch (err) {
+        audioProbe = null;
+        startMseAudio(csd);
+      }
+    } else {
+      startMseAudio(csd);
     }
   }
 
@@ -2487,13 +2755,46 @@ function markLive() {
     var hi = ((bytes[1] << 24) | (bytes[2] << 16) | (bytes[3] << 8) | bytes[4]) >>> 0;
     var lo = ((bytes[5] << 24) | (bytes[6] << 16) | (bytes[7] << 8) | bytes[8]) >>> 0;
     var pts = hi * 4294967296 + lo;
-    if (config) { startAudioPlayer(payload); return; }
+    if (config) { handleAudioConfig(payload); return; }
+    if (audioProbe && !audioProbe.closed) {
+      if (audioProbe.queue.length > 24) audioProbe.queue.splice(0, audioProbe.queue.length - 12);
+      audioProbe.queue.push({ pts: pts, payload: new Uint8Array(payload) });
+      return;
+    }
     if (audioPlayer && !audioPlayer.closed) {
-      if (audioPlayer.queue.length > 60) audioPlayer.queue.splice(0, audioPlayer.queue.length - 30);
-      audioPlayer.queue.push({ pts: pts, payload: payload });
-      pumpAudio(audioPlayer);
+      if (audioPlayer.kind === 'webaudio') sinkPushPacket(audioPlayer, pts, payload);
+      else enqueueMseAudioPacket(audioPlayer, pts, payload);
     }
   }
+
+  // Compact audio diagnostics (also used by automated tests).
+  window.__lmAudioState = function () {
+    var ap = audioPlayer;
+    var out = {
+      kind: ap ? ap.kind : (audioProbe ? 'probing' : ''),
+      frames: ap ? (ap.frames || 0) : 0,
+      dropped: ap ? (ap.dropped || 0) : 0,
+      errors: ap ? (ap.errors || 0) : 0,
+      playedMs: ap && ap.playedMs ? Math.round(ap.playedMs) : 0,
+      ctx: audioCtx ? audioCtx.state : '',
+      ctxTime: audioCtx ? audioCtx.currentTime : 0,
+      lastErr: ap ? (ap.lastErr || '') : ''
+    };
+    if (ap && ap.kind === 'mse') {
+      var ct = 0, end = 0;
+      try { ct = mseAudioEl ? mseAudioEl.currentTime : 0; } catch (err) {}
+      try { var b = mseAudioEl.buffered; if (b && b.length) end = b.end(b.length - 1); } catch (err) {}
+      out.mseIn = ap.inPackets || 0;
+      out.mseAppends = ap.appends || 0;
+      out.mseAppendErrors = ap.appendErrors || 0;
+      out.mseAppendErr = ap.appendErr || '';
+      out.mseQueue = ap.queue.length;
+      out.msePaused = mseAudioEl ? mseAudioEl.paused : null;
+      out.mseTime = ct;
+      out.mseBufferedEnd = end;
+    }
+    return out;
+  };
 
   // ---------------- keyboard (UHID hardware keyboard) ----------------
   var HID_CHARS = {};
@@ -2664,6 +2965,15 @@ function markLive() {
     }
     var bw = Math.max(2, Math.round(cssW * dpr));
     var bh = Math.max(2, Math.round(cssH * dpr));
+    // Cap the backing store (~1.3 MP): a full-window landscape box at DPR 1.5
+    // is ~1.9 MP, which makes every drawImage needlessly expensive on CPU /
+    // software raster while the phone stream itself is only 960-1080 px wide.
+    var MAX_BACKING_PIXELS = 1300000;
+    if (bw * bh > MAX_BACKING_PIXELS) {
+      var k = Math.sqrt(MAX_BACKING_PIXELS / (bw * bh));
+      bw = Math.max(2, Math.round(bw * k));
+      bh = Math.max(2, Math.round(bh * k));
+    }
     canvasEl.width = bw;
     canvasEl.height = bh;
     canvasCtx.imageSmoothingEnabled = true;
@@ -2732,13 +3042,44 @@ function markLive() {
     syncCanvasVisibility();
   }
   function stopMsePresentation() {
-    if (msePresentRaf) cancelAnimationFrame(msePresentRaf);
+    if (msePresentRaf) {
+      if (msePresentKind === 'vfc') {
+        try { if (videoEl.cancelVideoFrameCallback) videoEl.cancelVideoFrameCallback(msePresentRaf); } catch (err) {}
+      } else {
+        cancelAnimationFrame(msePresentRaf);
+      }
+    }
     msePresentRaf = 0;
+    msePresentKind = '';
   }
   function startMsePresentation() {
     if (msePresentRaf || state.wcActive || !state.live || viewAngle(decodedW, decodedH) === 0) return;
+    // Draw the current frame right away: a static screen produces no new video
+    // frames, so waiting for the next one made the rotate button look dead.
+    if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight);
+    }
+    if (videoEl.requestVideoFrameCallback) {
+      var onVf = function () {
+        msePresentRaf = 0;
+        msePresentKind = '';
+        if (state.wcActive || !state.live || viewAngle(decodedW, decodedH) === 0) {
+          syncCanvasVisibility();
+          return;
+        }
+        if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+          drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight);
+        }
+        msePresentKind = 'vfc';
+        msePresentRaf = videoEl.requestVideoFrameCallback(onVf);
+      };
+      msePresentKind = 'vfc';
+      msePresentRaf = videoEl.requestVideoFrameCallback(onVf);
+      return;
+    }
     var tick = function () {
       msePresentRaf = 0;
+      msePresentKind = '';
       if (state.wcActive || !state.live || viewAngle(decodedW, decodedH) === 0) {
         syncCanvasVisibility();
         return;
@@ -2746,8 +3087,10 @@ function markLive() {
       if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
         drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight);
       }
+      msePresentKind = 'raf';
       msePresentRaf = requestAnimationFrame(tick);
     };
+    msePresentKind = 'raf';
     msePresentRaf = requestAnimationFrame(tick);
   }
   function refreshPresentation() {
@@ -2758,7 +3101,10 @@ function markLive() {
     }
     if (state.wcActive) {
       syncCanvasVisibility();
-      return; // the next decoded frame redraws with the new angle
+      // Repaint immediately from the retained last decoded frame: on a static
+      // screen no new decoded frame would arrive to trigger the redraw.
+      if (state.wcPlayer && state.wcPlayer.redrawLast) state.wcPlayer.redrawLast();
+      return;
     }
     if (viewAngle(decodedW, decodedH) !== 0) {
       syncCanvasVisibility();
@@ -2836,8 +3182,11 @@ function markLive() {
     railR.style.right = 'auto';
     railR.style.top = cy2 + 'px';
   }
-  if (window.ResizeObserver) { new ResizeObserver(function () { positionRails(); }).observe(stageEl); }
-  window.addEventListener('resize', positionRails);
+  function redrawWcIfNeeded() {
+    if (state.wcActive && state.wcPlayer && state.wcPlayer.redrawLast) state.wcPlayer.redrawLast();
+  }
+  if (window.ResizeObserver) { new ResizeObserver(function () { positionRails(); redrawWcIfNeeded(); }).observe(stageEl); }
+  window.addEventListener('resize', function () { positionRails(); redrawWcIfNeeded(); });
   function syncRotateUi() {
     var l = $('rotateLabel');
     if (l) l.textContent = state.rotateMode === 'land' ? '横屏' : state.rotateMode === 'port' ? '竖屏' : '自动';
@@ -2986,13 +3335,59 @@ function markLive() {
       latencyAvg: 0,
       decoder: null,
       decoderCfg: null,
-      decodeQueueMax: Math.max(3, Math.min(8, Math.round(baseFps * 0.1))),
+      // Presentation is coalesced at display refresh (see output handler), so
+      // the decode queue only grows when the decoder itself falls behind: allow
+      // a ~0.2 s burst instead of dropping frames on tiny hiccups.
+      decodeQueueMax: Math.max(4, Math.min(12, Math.round(baseFps * 0.2))),
       queueStallStart: 0,
       lastQueueFlushAt: -1e9,
       lastArrivalAt: 0,
       arrivalIntervalMs: 0,
       lastKeyReq: 0,
-      formatChecked: false
+      formatChecked: false,
+      pendingFrame: null,
+      lastFrame: null,
+      presentRaf: 0,
+      staleDropped: 0
+    };
+    state.wcPlayer = player;
+    function presentPendingFrame() {
+      player.presentRaf = 0;
+      var frame = player.pendingFrame;
+      if (!frame) return;
+      player.pendingFrame = null;
+      if (player.closed) { try { frame.close(); } catch (err) {} return; }
+      try {
+        var w = frame.displayWidth, h = frame.displayHeight;
+        drawPresented(frame, w, h);
+        if (!player.live) {
+          player.live = true;
+          state.wcActive = true;
+          state.decodeLabel = player.decodeLabel;
+          syncCanvasVisibility();
+          onLive(player);
+        }
+        // Retain a clone of the last presented frame: rotate / resize /
+        // fullscreen can then repaint immediately even if the phone screen is
+        // static and no new decoded frame arrives.
+        if (player.lastFrame) { try { player.lastFrame.close(); } catch (err) {} }
+        try { player.lastFrame = frame.clone(); } catch (err) { player.lastFrame = null; }
+      } catch (err) {
+        onError(err);
+      } finally {
+        try { frame.close(); } catch (err) {}
+      }
+    }
+    player.redrawLast = function () {
+      if (player.closed || !player.lastFrame || player.presentRaf) return;
+      if (player.pendingFrame) { presentPendingFrame(); return; }
+      player.presentRaf = requestAnimationFrame(function () {
+        player.presentRaf = 0;
+        if (player.closed || !player.lastFrame) return;
+        try {
+          drawPresented(player.lastFrame, player.lastFrame.displayWidth, player.lastFrame.displayHeight);
+        } catch (err) {}
+      });
     };
     var decoder = new VideoDecoder({
       output: function (frame) {
@@ -3004,7 +3399,9 @@ function markLive() {
             var chromeWin = /Windows/.test(ua) && /Chrome\//.test(ua) && !/Edg\//.test(ua);
             if (codecName === 'hevc' && chromeWin && frame.format === 'NV12') {
               hevcNv12Fix = true;
-              hevcWarmupFrames = 30;
+              // Sync readback warm-up is expensive; a handful of frames is
+              // enough to avoid D3D11 NV12 ghosting without stalling the start.
+              hevcWarmupFrames = 12;
               canvasCompositeMode = '';
             }
           }
@@ -3018,19 +3415,27 @@ function markLive() {
               state.recvToDrawMs = player.latencyAvg;
             }
           }
-          var w = frame.displayWidth, h = frame.displayHeight;
-          drawPresented(frame, w, h);
-          if (!player.live) {
-            player.live = true;
-            state.wcActive = true;
-            state.decodeLabel = player.decodeLabel;
-            syncCanvasVisibility();
-            onLive(player);
+          // Latest-frame presentation: keep only the newest decoded frame and
+          // draw it on the next animation frame. Superseded frames are closed
+          // without ever touching the decoder's reference chain, so a slow
+          // draw never forces needKey/IDR stalls (visible frame drops) and the
+          // main thread always paints the freshest picture.
+          if (player.pendingFrame) {
+            try { player.pendingFrame.close(); } catch (err) {}
+            player.staleDropped++;
           }
+          player.pendingFrame = frame;
+          if (!player.presentRaf) {
+            if (!player.live) {
+              presentPendingFrame();
+            } else {
+              player.presentRaf = requestAnimationFrame(presentPendingFrame);
+            }
+          }
+          // frame ownership transferred to pendingFrame
         } catch (err) {
+          try { frame.close(); } catch (e2) {}
           onError(err);
-        } finally {
-          try { frame.close(); } catch (err) {}
         }
       },
       error: function (err) {
@@ -3089,23 +3494,23 @@ function markLive() {
         return;
       }
       // Burst-tolerant WebCodecs backpressure: transient decode queue spikes
-      // are decoded through; only sustained saturation (200 ms) drops deltas
-      // and asks for an IDR. A queue still bloated >1 s is rebuilt. A keyframe
-      // behind >250 ms of stale queued frames flushes them instead of waiting
-      // behind them (3 s cooldown prevents flush/IDR loops).
+      // are decoded through; only sustained saturation drops deltas and asks
+      // for an IDR. A queue still bloated >1.5 s is rebuilt. A keyframe behind
+      // >300 ms of stale queued frames flushes them instead of waiting behind
+      // them (cooldown prevents flush/IDR loops).
       var qsize = player.decoder.decodeQueueSize;
       var qmax = player.decodeQueueMax;
       if (!key && qsize >= qmax) {
         if (!player.queueStallStart) player.queueStallStart = now;
         var saturatedMs = now - player.queueStallStart;
-        if (saturatedMs > 1000) {
+        if (saturatedMs > 1500) {
           flushDecodeQueue();
           player.needKey = true;
           player.queueStallStart = 0;
           requestKeySoon(now);
           return;
         }
-        if (saturatedMs > 200) {
+        if (saturatedMs > 300) {
           player.needKey = true;
           requestKeySoon(now);
           return;
@@ -3115,7 +3520,7 @@ function markLive() {
       }
       if (key && qsize > 0) {
         var interval = player.arrivalIntervalMs > 0 ? player.arrivalIntervalMs : (1000 / baseFps);
-        if (qsize * interval >= 250 && now - player.lastQueueFlushAt >= 3000) {
+        if (qsize * interval >= 300 && now - player.lastQueueFlushAt >= 1500) {
           flushDecodeQueue();
         }
       }
@@ -3428,6 +3833,7 @@ function markLive() {
       var finishCreate = function (created) {
         player = created;
         msePlayer = created;
+        state.wcPlayer = created && created.wc ? created : null;
         // A mid-stream config (rotation) is always followed by a fresh IDR from
         // the restarted encoder; only the initial setup needs a nudge.
         if (!settled) requestKeyframeOn(ws);
@@ -4876,8 +5282,10 @@ function markLive() {
     var active = !!(document.fullscreenElement || document.webkitFullscreenElement);
     fullLabel.textContent = active ? '退出全屏' : '全屏';
     document.body.classList.toggle('fs', active);
+    canvasFitKey = '';
     fsWake();
     positionRails();
+    if (state.wcPlayer && state.wcPlayer.redrawLast) state.wcPlayer.redrawLast();
   }
 
   btnFull.addEventListener('click', toggleFullscreen);

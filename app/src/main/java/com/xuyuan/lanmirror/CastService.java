@@ -1373,7 +1373,7 @@ public class CastService extends Service {
             ScrcpySession session = scrcpySession;
             if (session == null) return;
             long now = SystemClock.uptimeMillis();
-            long throttleMs = 700;
+            long throttleMs = 450;
             if (now - lastScrcpyResetUptimeMs < throttleMs) return;
             lastScrcpyResetUptimeMs = now;
             try {
@@ -2261,8 +2261,10 @@ public class CastService extends Service {
         CastState.Snapshot s = CastState.get();
         LanHttpServer hs = httpServer;
         if (hs != null) {
-            // ~1.2s of stream at the current target bitrate, floor 2MB.
-            hs.setVideoBudgetBytes(Math.max(1_500_000L, (long) targetBitrateKbps * 112L));
+            // ~0.9s of stream at the current target bitrate (legacy MSE
+            // budget). Low-latency WebSocket clients scale this down to a
+            // ~250 ms jitter-tolerant window inside LanHttpServer.
+            hs.setVideoBudgetBytes(Math.max(450_000L, (long) targetBitrateKbps * 112L));
         }
         JSONObject json = new JSONObject();
         try {

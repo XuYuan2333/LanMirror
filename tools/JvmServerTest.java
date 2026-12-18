@@ -74,6 +74,10 @@ public final class JvmServerTest {
     private static volatile long wsIdleUntilMs = 0;
     private static volatile long wsPtsGapUs = 0;
     private static volatile boolean wsIdleResumeKey = false;
+    // Optional AAC fixture (args[6]): mimics scrcpy-server's audio stream.
+    private static byte[] audioAsc = null;
+    private static final List<byte[]> audioFrames = new ArrayList<>();
+    private static volatile boolean audioConfigPending = false;
 
     public static void main(String[] args) throws Exception {
         int preferred = Integer.parseInt(args[0]);
@@ -149,6 +153,26 @@ public final class JvmServerTest {
                 }
             }
         }
+        if (args.length >= 7) {
+            File ad = new File(args[6]);
+            File cfgA = new File(ad, "config.json");
+            File binA = new File(ad, "frames.bin");
+            if (cfgA.isFile() && binA.isFile()) {
+                String cfgText = new String(Files.readAllBytes(cfgA.toPath()), StandardCharsets.UTF_8);
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("\"csd0\"\\s*:\\s*\"([^\"]+)\"").matcher(cfgText);
+                if (m.find()) audioAsc = java.util.Base64.getDecoder().decode(m.group(1));
+                try (DataInputStream in = new DataInputStream(new FileInputStream(binA))) {
+                    int count = in.readInt();
+                    for (int i = 0; i < count; i++) {
+                        int len = in.readInt();
+                        byte[] payload = new byte[len];
+                        in.readFully(payload);
+                        audioFrames.add(payload);
+                    }
+                }
+            }
+        }
         if (activeWsConfig == null) activeWsConfig = wsConfigJson;
 
         // Occupy the preferred port so the fallback path of LanHttpServer.start() is exercised too.
@@ -169,7 +193,12 @@ public final class JvmServerTest {
 
             @Override
             public String handleApi(String path, String body) {
-                return handle(path, body == null ? "" : body);
+                String b = body == null ? "" : body;
+                String r = handle(path, b);
+                if (r != null && r.contains("not_found") && path.startsWith("/api/")) {
+                    r = handle(path.substring(4), b);
+                }
+                return r;
             }
 
             @Override
@@ -210,6 +239,7 @@ public final class JvmServerTest {
                 wsCodec = "avc";
                 wsIndex = 0;
                 client.sendText(activeWsConfig);
+                if (audioAsc != null && !audioFrames.isEmpty()) audioConfigPending = true;
                 wsActive = true;
             }
 
@@ -253,6 +283,50 @@ public final class JvmServerTest {
         }, "JvmServerTest-Frames");
         publisher.setDaemon(true);
         publisher.start();
+
+        Thread audioPublisher = new Thread(() -> {
+            long nextNs = System.nanoTime();
+            int idx = 0;
+            long ptsUs = 0;
+            while (true) {
+                try {
+                    if (audioAsc == null || audioFrames.isEmpty() || server.getWebSocketCount() == 0) {
+                        Thread.sleep(20);
+                        nextNs = System.nanoTime();
+                        continue;
+                    }
+                    long now = System.nanoTime();
+                    if (now < nextNs) {
+                        Thread.sleep(2);
+                        continue;
+                    }
+                    nextNs += 21_333_000L;
+                    if (now - nextNs > 200_000_000L) nextNs = now;
+                    if (audioConfigPending) {
+                        audioConfigPending = false;
+                        byte[] cfg = new byte[9 + audioAsc.length];
+                        cfg[0] = 3;
+                        System.arraycopy(audioAsc, 0, cfg, 9, audioAsc.length);
+                        server.broadcastWebSocketBinary(cfg);
+                    }
+                    byte[] payload = audioFrames.get(idx % audioFrames.size());
+                    idx++;
+                    byte[] packet = new byte[9 + payload.length];
+                    packet[0] = 2;
+                    for (int i = 0; i < 8; i++) {
+                        packet[1 + i] = (byte) (ptsUs >>> (8 * (7 - i)));
+                    }
+                    System.arraycopy(payload, 0, packet, 9, payload.length);
+                    ptsUs += 21_333L;
+                    server.broadcastWebSocketBinary(packet);
+                } catch (InterruptedException e) {
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "JvmServerTest-Audio");
+        audioPublisher.setDaemon(true);
+        audioPublisher.start();
 
         Thread wsPublisher = new Thread(() -> {
             while (true) {
