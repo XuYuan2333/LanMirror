@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">局域网投屏</string>
+    <string name="accessibility_label">局域网投屏远程控制</string>
+    <string name="accessibility_summary">允许电脑浏览器点击、滑动手机屏幕并使用导航键</string>
+    <string name="accessibility_desc">仅用于执行你在电脑浏览器上触发的点击、滑动、导航键和文字输入操作。文字输入只在手机本地查找当前聚焦的输入框并写入内容，不会读取或上传屏幕内容到互联网。</string>
+</resources>

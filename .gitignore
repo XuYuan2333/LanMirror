@@ -1,0 +1,25 @@
+# Build outputs / local release artifacts
+/build/
+/dist/
+/client-windows/bin/
+/client-windows/obj/
+**/__pycache__/
+*.pyc
+*.idsig
+
+# Signing secrets — NEVER commit
+/signing/
+*.jks
+*.keystore
+.keystore-pass
+
+# Windows native runtime DLLs (available in the Windows client release zip;
+# place into client-windows/native-win64/ to rebuild the client from source)
+/client-windows/native-win64/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

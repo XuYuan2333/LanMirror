@@ -1,0 +1,326 @@
+# 局域网投屏（LanMirror）v4.8.0 · 真我 GT6 / ColorOS
+
+**不再依赖 Shizuku。** 手机只装本 APK，电脑只用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
+
+- 安装包：`dist/LanMirror-v4.8.0.apk`（约 4.9 MB，arm64-v8a）
+- 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
+- 版本：4.8.0（versionCode 40，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
+- 签名：APK Signature Scheme v2 + v3；zipalign 通过
+- 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
+
+## 仓库与发布
+
+- GitHub：<https://github.com/XuYuan2333/LanMirror>
+- 安装包与发布文件：GitHub Releases 的 `v4.8.0`（Android APK、Windows 轻客户端 zip、源码包、校验值）
+- 源码目录：
+  - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
+  - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
+  - `tools/`：图标生成、模拟手机服务端与浏览器回归脚本
+  - `build-apk.sh` / `build-client.sh`：无 Gradle 的 APK 构建脚本与 Windows 客户端交叉构建脚本
+  - `NOTICE.md`：内置开源组件声明
+
+### 从源码构建
+
+```bash
+# Android APK（需要 Android SDK 34 / build-tools 34.0.0、JDK 17）
+# 首次构建未找到 signing/lanmirror-release.jks 时会自动生成本地签名，并把随机密码写到
+# 本地 gitignored 的 signing/.keystore-pass；也可通过 LANMIRROR_KEYSTORE_PASS 环境变量指定。
+./build-apk.sh
+
+# Windows 轻客户端（需要 .NET 8 SDK，详见 client-windows/README.md）
+# client-windows/native-win64/ 的 SDL2/FFmpeg DLL 不入库；从 Releases 的
+# LanMirrorClient-v1.0.0-win64.zip 中解压 DLL 到该目录后再运行：
+./build-client.sh 1.0.0
+```
+
+> 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v3.0.0 重构：去掉 Shizuku，内置「无线调试 ADB + scrcpy-server」
+
+旧版依赖 Shizuku App 提供 shell 权限，但 ColorOS 上切回应用时 Shizuku 容易停止服务甚至导致闪退。v3.0.0 把这条链路搬进 APK 内：
+
+1. **APK 内置 ADB 客户端**（基于开源 `libadb-android` + SPAKE2 + Conscrypt/BouncyCastle，arm64 native 库随包打包）：直接连接 Android 官方的「无线调试」配对端口与连接端口，配对后保存 RSA 身份，后续免重装 Shizuku。
+2. **用 ADB 启动内置 `scrcpy-server 3.1`**：通过 ADB `sync:` 把 `assets/scrcpy-server` 推到 `/data/local/tmp/lanmirror-scrcpy.jar`，用 `shell:` 以 shell 身份启动，再打开 `localabstract:scrcpy_<scid>` 的视频/控制通道。scrcpy-server 用 SurfaceControl 采集物理屏，**通知栏、控制中心、状态栏、导航栏都完整可见**，并通过原生控制协议注入触控/按键/文字（无需无障碍）。
+3. **低延迟链路**：MediaCodec 硬件编码，`latency=1,i-frame-interval=1,max-bframes=0`；默认 H.265，浏览器不支持或编码失败自动改连 H.264；自动码率上限 12 Mbps，也可手动设置。画面通过 WebSocket（fMP4 + MSE）送到浏览器，支持分辨率/帧率/码率设置。
+4. **修复触控协议**：`inject_touch_event` 数据包补齐 pressure 字段（32 字节），拖动走 `down → move → up` 连续触控；点击/滑动/三大金刚键/输入文字/锁屏/截屏/音量/通知栏/控制中心均可用。
+5. **应用内不再包含 Shizuku SDK/Provider/权限**，也不会因 Shizuku 停止或 binder 断开而闪退。
+
+
+
+
+## v4.8.0：参考 MoonlightWeb 改为硬解优先的双模式
+
+MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({...config, hardwareAcceleration:'prefer-hardware'})` 明确探测硬件解码器，支持才配置 `prefer-hardware`；不支持则同一编码先用软件 WebCodecs 兜底，而不是直接切 MSE/换编码；只有 HDR 回读/增强路径需要 CPU 可读帧时才强制 `prefer-software`。参考这一策略，把两种流畅策略统一改为硬解优先（独立实现）：
+
+- **极速（H.264 优先 · 硬解优先）**：编码顺序 H.264 → H.265 → AV1；每条编码按 `prefer-hardware` → `prefer-software` → `no-preference` 打分，硬件 H.264 优先，硬件不可用时先尝试软件 WebCodecs，最后才 MSE。之前极速档强制 H.264 软解。
+- **自动（现代编码优先 · 硬解优先）**：编码保持现代编码优先（硬件 AV1 > 硬件 H.265 > 硬件 H.264；软件路径优先 H.264/H.265，不优先软解 AV1）；WebCodecs 不可用才落到 MSE，不再把 MSE 排在软件 WebCodecs 前面；实际配置阶段 `probeWcConfig` 也按 `prefer-hardware → prefer-software → no-preference` 依次回退，避免硬件探测失败直接掉到 MSE。
+- 无头 Chromium 回归：无 GPU 环境自动退到 H.264 软件并显示 `极速 软解`；模拟 `prefer-hardware` 支持时页面探测选择 `WebCodecs 硬解`、顶栏显示 `硬解`，E2E 无报错。真实 Windows Chrome/3070 的硬解表现待实测。
+
+## v4.7.0：参考 MoonlightWeb 的解码队列与 HEVC 呈现修正
+
+参考 MoonlightWeb（GPL-3.0，仅参考思路独立实现，不复制其代码）浏览器端实测与源码后的取舍：
+
+- **渲染后端不动**：MoonlightWeb 在 Windows Chrome 的实测显示 SDR 无增强时 **主线程 Canvas2D（desynchronized）最快**；WebGPU 平均多 4–12 ms，WebCodecs+OffscreenCanvas Worker 实测无收益（auto 默认关闭），`<video>` 慢 35–90 ms；WebGL2 只在 Firefox/iOS 或做超分增强时更优。因此继续用现有 Canvas2D desync 路径，不引入游戏引擎/WebGPU。
+- **突发容忍的 WebCodecs 背压**：原先 `decodeQueueSize > 3` 立即丢 delta、等下一个 IDR，瞬时抖动也会触发整条流回 IDR，容易卡顿循环。现在按 MoonlightWeb 的时间策略改为：队列超阈值（约 100 ms 帧数，3–8 帧）先解码穿过突发；持续 >200 ms 才丢 delta 并请求 IDR（请求 300 ms 节流）；持续 >1 s 重建解码器；关键帧到来时若前面仍压着 ≥250 ms 的旧帧且距上次清理 ≥3 s，则 `reset()+configure()` 清掉陈旧帧并恢复 CSD 后再喂关键帧。
+- **Windows Chrome HEVC NV12 残影防护**：检测到 HEVC `NV12` 硬解帧时，Canvas2D 使用 `globalCompositeOperation='copy'` 绘制，并在前 30 帧用 1×1 `getImageData` 做轻量 GPU 同步（只对 HEVC NV12 路径生效，H.264 软解默认极速档不受影响）。
+- **未采用**：FramePacer 自适应 25 ms 抖动缓冲（MoonlightWeb 默认关闭，Wi‑Fi 下会明显加延迟）、WebGL/WebGPU 渲染、Worker 化、WebRTC 传输；这些要么无收益要么代价高于当前局域网低延迟优先目标。
+
+## v4.6.0：画布按显示尺寸 1:1 渲染 + 触控首帧即发
+
+- **画布 1:1 backing store**：WebCodecs/旋转画布由固定按解码尺寸（如 1080×2376）改为按屏幕实际显示框（CSS 像素 × DPR，上限 1.5）绘制，每帧省掉合成器对 1080p 大画布的缩放与显存/填充带宽；窗口缩放、全屏、手动旋转都会自动重新贴合，且全屏时画布元素就是视频实际内容区域，带黑边时触控坐标也能精确映射。
+- **拖动触控零排队**：增强模式 move 不再固定等 4ms 定时器，命中 125–250Hz 鼠标时每个原始位置立即发出，仅对 1000Hz 以上鼠标按 2ms（500Hz 上限）合并；down/up 仍会先刷出待发 move，顺序不变。
+- **关于垂直同步（vsync）**：页面无法关闭浏览器合成器/Windows DWM 的 vsync；极速档已使用 `desynchronized: true` 低延迟画布、解码回调内直接 `drawImage`，页面 JS 没有任何 rAF 等垂直同步的代码。若想进一步试验，只能给 Chrome/Edge 快捷方式加启动参数 `--disable-gpu-vsync --disable-frame-rate-limit`（整浏览器生效，可能撕裂/增加 GPU 占用，页面内做不到）。
+
+## v4.5.0：浏览器低延迟链路（对齐轻客户端手感）
+
+- **流畅策略（画面设置 → 流畅策略）**：默认「极速低延迟」= 优先 WebCodecs **H.264 软解**（optimizeForLatency，走渲染进程本地解码，避开浏览器 GPU 进程解码队列与硬件解码帧缓冲）；可切回「自动（硬解/现代编码优先）」保留 AV1/H.265 硬解优先逻辑。
+- **修复 WebCodecs 关键帧识别**：H.264 改用 `avc1` 配置，并把 CSD（SPS/PPS）插在 AUD 之后再送入解码器（原先拼在 AUD 前，新版 Chromium 会判定非关键帧并报错/回退）；横竖屏新 config 自动重建解码器。
+- **渲染热路径瘦身**：稳定帧只调用一次 `drawImage`，不再每帧重建 canvas transform/切换 class；状态轮询不再反复重建隐藏的设置面板与布局；全屏悬浮控制条关闭 `backdrop-filter` 模糊；画布去掉透明度过渡。
+- **操控延迟**：增强模式下鼠标按下立即发送 `touch down`（不再等松手后 `/api/tap` 或移动 9px 阈值）；拖动监听 `pointerrawupdate` 并按 4ms 合并发送 move，滑出画框仍持续捕获。
+- **顶栏指标**：新增 `收→画 Xms`（WebSocket 收到帧到绘制提交的耗时，便于和 Windows 客户端对比）。
+
+## v4.4.0：滑出手机画框后继续拖动
+
+- **增强模式（scrcpy 连续触控）**：拖动坐标不再夹在手机画框边缘。鼠标移出画框后继续按真实位移发送超出屏幕范围的触控坐标（Android 原生允许手势开始后手指/触控点移出屏幕边界），画框外往右滑、往左滑、斜向滑都会继续生效。
+- **兼容模式（无障碍滑动）**：无障碍滑动必须从屏幕内开始，因此鼠标移出画框后会在最近的屏幕边缘生成方向、位移一致的等效滑动（例如在右边缘持续产生向右滑动），越过右/左/上/下边界都能继续操作；重新移回画框内时恢复跟手坐标。
+- **兼容模式指令队列**：仅合并首尾严格相连的拖动分段，避免把画框外连续边缘滑动错误合并；队列积压时优先丢弃最旧的滑动/移动指令，防止松手后还在延迟执行。
+
+## v4.3.0：切回标签页自动重连 + 滑出画面持续捕获鼠标
+
+- **标签页切回自动重连**：浏览器从其他标签页切回时主动重建一次画面链路（重新请求关键帧和音频），同时清理后台期间可能卡住的鼠标手势；页面从往返缓存恢复（`pageshow`）也会重连。
+- **指针持续捕获**：拖动改为在 `window` 级监听 `pointermove` / `pointerup` / `pointercancel`，鼠标滑出手机画框、划到两侧工具栏或松开在画面外仍会持续发送拖动并在松手时正确结束；窗口失焦、隐藏页面时自动释放手势。
+- **修复鼠标卡死**：如果浏览器在窗口外丢失了 `pointerup`，下一次按下会用同一鼠标指针自动恢复手势，不再一直提示“暂不支持双指缩放”。
+- **兼容模式拖动队列合并**：手机端把排队中的连续 `/api/swipe` 合并为「最早起点 → 最新终点」的一段，避免无障碍 `dispatchGesture` 回调较慢时排队堆积造成拖动发粘。
+
+## v4.2.0：移除延迟模式开关 + 三大金刚键移到底部 + 兼容模式默认选中
+
+- 删除「画面设置」里的延迟模式（低延迟 / 平衡）切换及其前后端配置字段，固定使用原有默认低延迟参数；保留「跳到最新画面」。
+- 浏览器端：返回 / 主页 / 任务 三键移出左侧工具栏，固定到手机画框下方；仅图标无文字，等高 3 等分；宽度跟随手机画框（竖屏时为手机宽度，横屏时取画框短边即等同于竖屏宽度），横屏与全屏同样位于底部；全屏空闲时自动隐藏。
+- 手机端：修复启动时两个模式 Tab 都未高亮的问题，启动即刷新 Tab 选中态；首次进入默认选中兼容模式（旧版本自动写入的增强模式偏好会迁移一次），之后保留用户手动切换。
+## v4.1.0：连接自动择优（AV1/H.265/H.264）+ 网络质量自适应
+
+- **自动选择最优编解码**：连接前探测手机硬件编码器（`/api/status` 新增 `encoders`，按 scrcpy 模式过滤 AV1）与浏览器解码能力（WebCodecs 硬解 > MSE > WebCodecs 软解，同档位现代编码优先 AV1 > H.265 > H.264），再按排序依次尝试并保留失败回退；增强模式新增 `/ws/av1` 与 scrcpy-server `video_codec=av1`，兼容模式仍只启用 H.265/H.264。
+- AV1 在浏览器端走 WebCodecs 原始 OBU 路径，把 csd 序列头随关键帧送入解码器；MSE 路径不支持 AV1 时自动跳过。
+- **连接时网络质量探测**：页面打开首次连接前先执行轻量测速（新增 `GET /api/ping` RTT/抖动探测与 `GET /api/speed` 2 MB 流式测速，浏览器读取约 320 ms 后取消），按实测带宽与 RTT 选择档位并调用 `/api/config` 下发分辨率、帧率、自动码率与延迟模式：
+  - 优（≥40 Mbps，RTT≤22ms）：1080p · 60 FPS · 低延迟
+  - 良（≥24 Mbps，RTT≤45ms）：960p · 45 FPS · 低延迟
+  - 一般（≥12 Mbps）：720p · 30 FPS · 平衡
+  - 较差（≥5 Mbps）：540p · 24 FPS · 平衡
+  - 弱：540p · 15 FPS · 平衡
+- 自动适配只在本页首次连接执行一次，之后手动调整设置或断线重连不会被覆盖；刷新页面重新测速。连接成功会提示「已按网络自动适配：分辨率 · 帧率 · 码率」。
+
+## v4.0.0：低延迟 / 平衡双档 + 跳到最新画面 + 界面状态修复
+
+- **低延迟 / 平衡两档（画面设置）**：默认保留平衡档。低延迟档同时把视频 WS 发送预算从 1/8 收紧到约 1/14、MSE 队列预算压到约 0.22 秒、WebCodecs 解码队列上限降到 1 帧、追帧阈值和自动跳转阈值大幅收紧，并在背压时更快请求新的关键帧；适合优先保证“看到的就是最新画面”，允许舍弃旧帧。平衡档保持 v3.9.0 行为。设置会持久化在手机端，浏览器重连自动带上当前档位。
+- **跳到最新画面**：画面设置新增按钮，主动丢弃浏览器里已缓冲的旧画面并立刻请求手机重建关键帧，用于突发卡顿后快速追上实时画面。
+- **横竖屏切换后侧栏回到原位**：`syncLayout()` 每次都先用最新真实解码尺寸（含手动画框旋转）校正画框方向，再判断横屏布局，并在下一帧布局完成后再定位一次侧栏，避免手机旋转回竖屏后仍因旧尺寸状态把操作按钮留在底部。
+- **文案与手机端默认状态**：电脑端「多任务」改为「任务」；手机端默认进入增强模式，兼容模式面板与其独立管理，不再把两套选项同时展开。
+- **本机直连通道（实验性，自动回退）**：`ScrcpySession` 优先通过 Android `LocalSocket` 直连 scrcpy 的 abstract socket，省去 ADB 转发层；若 ROM/SELinux 拒绝则自动回退既有 ADB 通道，视频/音频/控制三个流一致处理。该路径尚未在真机上单独确认是否被放行，状态阶段会显示「已使用 scrcpy 本机直连通道」。
+- 回归：无头 Chromium 验证横屏底置 → 竖屏侧栏回位、过期状态不再把竖屏改回横屏、低延迟档请求体与按钮状态、跳到最新画面动作；APK 签名、zipalign 与版本校验通过。
+
+## v3.9.0：旋转只控电脑画框 + 全控制链路 WebSocket 化
+
+- **旋转语义纠正**：浏览器「自动 / 横屏 / 竖屏」只控制电脑端画框，不再修改手机系统旋转。自动档直接跟随真实解码帧尺寸；手动横竖屏在 canvas 上旋转呈现，触控坐标同步逆变换，避免点偏。首次启动会清除旧版 `rotate_mode` 偏好，并解除旧版可能遗留的手机横竖屏锁定一次，之后不再干预。
+- **操控延迟根因修复**：此前每个点击、触控 move/up、滑动、按键都新建一次 HTTP 连接，拖动时持续握手/排队。现全部复用视频 WebSocket：浏览器按每帧合并触控 move，手机端独立控制线程串行写入 scrcpy，过期 move 服务端再次合并；按钮/键盘走同一长连接并支持响应/错误提示，HTTP 仅作无 WS 时兜底。
+- **视频队列进一步防积压**：低延迟 WS 客户端软超预算立即请求编码器重启拿新 IDR；严重积压只保留最新关键帧或整 GOP 重同步，且修复了“大关键帧超过预算被误删”的边界。
+- **编码参数落地**：scrcpy `video_codec_options` 增加 `latency=1,max-bframes=0,bitrate-mode=1`（低延迟、无 B 帧、恒定码率），保留 1 秒关键帧间隔；WebCodecs 解码积压 >2 帧即跳下一关键帧并请求重同步。
+- 回归：真实 H.264/H.265 流 WebCodecs 出帧、横屏布局、全屏侧栏、手动画框旋转、旋转后触控坐标、点击/主页键 WS 发送均通过；APK 签名/zipalign 校验通过。
+
+## v3.8.0：旋转同步修复 + 真正的零缓冲低延迟
+
+- **横屏仍竖屏的根因与修复**：MainActivity 此前锁定 `screenOrientation="portrait"`，导致在 App 内点「横屏 / 自动」时系统无法旋转（user_rotation 设置被前台竖屏 Activity 压住），切到视频 App 又因 accelerometer_rotation 已被改成 0 而锁死竖屏。现已移除竖屏锁定（保留 configChanges 不重建 Activity），自动/横屏/竖屏三态真正作用于整机显示。
+- **旋转信号修正**：核实 scrcpy 3.1 `SurfaceEncoder` 的 12 字节视频头只写一次（`headerWritten`），v3.5.2 的"中途视频头识别"分支是死代码，已删除；旋转真实信号是编码器重启后重新下发的 config（SPS/PPS 新尺寸）+ 按新尺寸编码的帧，尺寸由 `dimensionProvider`（实时显示尺寸 → scrcpyDims）给出，显示变化监听在 scrcpy 模式下同步更新状态尺寸；触控/滑动坐标改用实时尺寸，不再按旧竖屏尺寸缩放。
+- **浏览器横屏布局修复**：WebCodecs 路径使用 canvas 而不是 `<video>`，旧守卫 `videoEl.videoWidth>0` 恒为假，状态轮询每 1.2s 把服务端旧尺寸写回 state，导致画框/侧栏退回竖屏。新增 `hasDecodedSize()` 统一按 canvas 或 video 的真实解码尺寸判定，并在首帧 markLive 时立即 syncLayout；解码尺寸变化即时刷新元信息与横屏布局。元信息新增「极速 / 兼容」标记区分 WebCodecs 与 MSE 路径。
+- **延迟与丢帧**：
+  - WebCodecs 客户端 WS 连接带 `?ll=1`，服务端进入低延迟模式：预算压到约 0.15s（原 ~1.2s），队列里一旦出现第二个关键帧就整 GOP 丢弃旧帧、只保留最新 GOP，不再积累多秒缓冲后再跳播。
+  - scrcpy 模式下 WS 背压回调此前是空实现，队列溢出只能干等下一个自然关键帧；现接入 `requestEncoderSyncFrame`（700ms 节流），通过 scrcpy RESET_VIDEO 让编码器立刻重启并下发新 config + IDR 关键帧，快速回到实时。
+  - WebCodecs 路径不再丢弃单个 delta 帧（会破坏参考链导致花屏/报错）；仅当解码队列 >6 帧时跳到下一个关键帧并请求手机立刻重建编码器。
+  - MSE 兜底队列预算 0.8s → 0.5s。
+
+## v3.7.0：WebCodecs 零缓冲快路径（极致低延迟）
+
+- 借鉴 scrcpy 原生客户端原则（手动解码、立即渲染、丢旧保新），浏览器新增 WebCodecs 快路径：VideoDecoder 硬解（prefer-hardware + optimizeForLatency）+ canvas 2D desynchronized 每帧立即上屏，绕开 MSE 缓冲队列与 compositor 排队；decodeQueueSize>2 时直接丢 delta 帧（skip_frames 等价），不再整 GOP 裁剪跳播。
+- Annex-B chunk 不带 description，编码串用 avc3/hev1 in-band 风味；config NAL 前置到首个关键帧；旋转时新 config 重建 decoder，canvas 随解码尺寸自适应。
+- MSE 全链路保留为兜底：WebCodecs 不存在 / isConfigSupported 不支持 / decoder 报错（wcFailed 标记）时自动回退 MSE，再兜底 MJPEG；仅 MSE 不可用但 WebCodecs 可用的浏览器也能出画面。
+- 输入/全屏/侧栏/横屏布局对 canvas 与 video 一视同仁（bindSurface、CSS 尺寸规则、object-fit contain）。
+
+## v3.6.0：恢复 v1.0 式顶部双 Tab + 兼容模式无障碍服务落地
+
+- 手机界面：顶部「增强模式 / 兼容模式」双 Tab（取代 hero 内三选 chips），两套独立管理面板：增强=无线调试配对卡+三步指南；兼容=兼容管理卡（录屏权限说明、MJPEG 兜底说明、无障碍状态与「去开启」入口）。Tab 切换即时切换面板与主按钮文案；旧 auto 偏好按是否已配对一次性迁移。
+- 无障碍：RemoteControlService 此前已实现但从未在 manifest 声明，系统设置里根本看不到、无法开启，兼容模式遥控永远 no_accessibility。现补声明（BIND_ACCESSIBILITY_SERVICE + intent-filter + accessibility_service_config），系统列表名称「局域网投屏遥控」；兼容卡实时显示已开启/未开启，一键跳转系统无障碍设置。
+- 兼容模式链路保持 v1.0 方案：MediaProjection 录屏 + H.265/H.264 + 浏览器 fMP4/MSE，MJPEG /stream 兜底；遥控走无障碍手势/全局键。
+
+## v3.5.2：修复手机横屏后电脑仍竖屏画框
+
+- 根因：scrcpy 在设备旋转时重启编码器并在视频流中途重写 12 字节视频头（codecId+宽+高）；旧解析把这段头当成帧 meta（pts/flags+size），导致尺寸永远停在初始竖屏值、后续包错位。现在识别中途视频头（高 32 位等于 codecId 且 size 为合理高度），更新 videoW/videoH 并等待新编码参数，config 广播带正确横屏尺寸，浏览器重建 MSE 后画框/元信息/侧栏随方向切换。
+- 浏览器：状态轮询与 bootstrap 不再用服务端旧尺寸覆盖已解码的真实尺寸（live 且 videoWidth>0 时以解码尺寸为准），避免横竖屏来回跳。
+
+## v3.5.1：侧栏贴近手机画框 + 恢复文字标签 + 修复兼容模式前台服务权限
+
+- 布局：左右侧栏不再贴窗口边缘，而是跟随手机画框矩形定位（画框左/右外 10px、垂直居中），窗口 resize、画框尺寸变化、全屏切换时自动重排；空间不足或横屏时仍合并底部横排。全屏时侧栏贴视口两侧。
+- 标签：所有按钮恢复图标+文字（10px），含声音/旋转状态字；底排同样带文字。
+- 兼容模式：补声明 android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION。targetSdk 34 起以 mediaProjection 类型 startForeground 必须持有该权限，缺失即 SecurityException（通知文案「Starting FGS with type mediaProjection callerApp…」），导致兼容模式无法启动。
+
+## v3.5.0：侧栏式控制布局 + 横屏底置 + 文案精简 + 丢帧调优
+
+- 布局：控制按钮改为左右两条竖向侧栏（左=返回/主页/多任务/音量/通知栏/控制中心/截屏/熄屏，右=文字/键盘/声音/旋转/设置/全屏/重连），悬浮于画面两侧不占版面；全屏时同样侧栏叠加、闲置 2.6s 自动隐藏、动鼠标即现；手机横屏或窗口过窄时两条侧栏自动合并为底部单横排。按钮仅图标+悬停提示，声音/旋转保留两字状态。
+- 文案：隐藏设置面板的实测摘要行与码率刻度小字，恢复推荐按钮缩短，工具条不再显示整排文字标签。
+- 丢帧：自动码率上限 80→20 Mbps、系数 0.40→0.22（960p30 约 13.4 Mbps），浏览器队列预算 0.6→0.8s，追帧阈值 0.25/0.16/0.10→0.32/0.22/0.14、紧急跳 0.35→0.45s/冷却 600ms，减少整 GOP 裁剪造成的可见丢帧。
+
+## v3.4.0：UHID 硬件键盘 + 声音/旋转快捷入口 + 横屏自适应
+
+- 键盘：改用 scrcpy UHID 虚拟 HID 键盘注入（标准 boot-keyboard 描述符），Android 视为物理键盘：手机虚拟键盘不再弹出（并设置 show_ime_with_hard_keyboard=0），Ctrl/Alt/Shift 组合走系统级语义；浏览器侧拦截 F5/Ctrl+R 等可拦截快捷键，F11 映射为页面全屏；窗口失焦自动清空按键防卡键。兼容模式保留文本/全局键兜底。中文输入请用「输入文字」弹窗或手机输入法。
+- 声音：工具栏新增声音按钮，循环 仅手机→仅电脑→同时（设置里同步显示）。
+- 旋转：工具栏新增旋转按钮，循环 自动→横屏→竖屏（shell 设置 accelerometer_rotation/user_rotation，增强模式可用）；修复自动横屏时 MSE init 尺寸不更新导致的黑边/压扁：监听 video resize，按解码出的真实宽高重追加 init segment。
+
+## v3.3.1：修复兼容模式启动崩溃 + 页面整体重构 + 全屏真正铺满
+
+- 崩溃根因：CastService 在 manifest 只声明 specialUse，兼容模式 startForeground(MEDIA_PROJECTION) 抛异常被 catch 后 stopSelf，系统随后抛 ForegroundServiceDidNotStartInTimeException。修复：manifest 声明 specialUse|mediaProjection；onStartCommand 进入 ACTION_START 第一时间同步 startForeground（含重复启动/切换模式路径）；运行中切换模式会先停旧管线再启新管线。
+- 全屏根因：#screenVideo 的 ID 级 width:auto/max-height 覆盖了全屏规则，画面缩在左上。修复：全屏用 ID 级规则强制 100%/contain 居中，stage 铺满视口纯黑无边框。
+- 页面重构：取消左右侧栏与独立导航 dock，改为单列「画面居中 + 底部统一工具条」（导航三键 | 文字/键盘/熄屏 | 音量/通知栏/控制中心/截屏 | 设置/全屏/重连）；全屏时工具条变为底部居中图标浮层，2.6s 无操作自动隐藏、动鼠标即现。
+
+## v3.3.0：兜底通道回归 + 两端界面重构 + 键盘/音频/熄屏 + 再降延迟
+
+- 兜底投屏：恢复 MediaProjection 通道（无需无线调试）。手机端「自动 / 增强 / 兼容」三档：自动=已配对无线调试走 scrcpy，否则走系统录屏授权兜底；兼容模式遥控依赖「远程控制」无障碍服务。
+- 音频：scrcpy 通道 AAC 音频流（audio_source=output）与兜底通道 AudioPlaybackCapture+AAC 硬编，浏览器 MSE 独立音轨播放并与画面追帧对齐；设置里「声音」三选：仅手机 / 仅电脑 / 同时（仅电脑时自动静音手机媒体流，停止投屏恢复）。
+- 键盘：浏览器物理键盘直接操作手机（字符注入、Enter/退格/方向/Esc=返回 等功能键、Ctrl/Alt/Shift 组合 meta），工具栏「键盘」开关，输入框/弹窗聚焦时自动让行。
+- 熄屏不锁屏：工具栏「锁屏」改为「熄屏/亮屏」开关；增强模式用 scrcpy 显示电源关闭 + PARTIAL_WAKE_LOCK 保持不自动锁屏；兼容模式用零亮度黑屏 Activity（屏幕 technically 常亮以维持采集）。
+- 界面：删除两端多余小字提醒；全屏时隐藏顶栏/左栏/导航 dock，画面顶满视口，右栏变为紧凑图标浮层并 2.6s 无操作自动隐藏、动鼠标即现。
+- 延迟：浏览器队列预算 0.9s→0.6s、手机端 1.2s→0.9s；追帧档 1.06/1.15/1.3，紧急跳播阈值 0.45s→0.35s、冷却 500ms；MSE 间隙跳播阈值 0.1s。
+
+## v3.2.1：低延迟抗抖动——GOP 感知字节预算队列 + MSE 间隙跳播
+
+- 现象：画面正常但延迟/丢帧频繁。根因：手机端 WS 队列仅 3 帧、浏览器队列仅 8 帧，超出即「清空等关键帧」；scrcpy 关键帧间隔 1s 且 3.1 的 RESET_VIDEO 只强制采集一帧、不能强制 IDR，因此每次 Wi-Fi/MSE 抖动都卡最多 1 秒。默认目标码率 24Mbps 时 1 个 GOP 约 3MB，3/8 帧的队列几乎必然溢出。
+- 手机端：WS 视频队列改为字节预算（约 1.2s 码率流量，下限 2MB，随 /api/status 刷新），溢出时只整段丢弃队首 GOP（保留关键帧起的完整 GOP），解码器不再出现 GOP 中间空洞；仅单个 GOP 超预算时才清空等关键帧。
+- 浏览器：接收队列同样改为字节预算（约 0.9s 码率流量，下限 600KB）+ 整 GOP 裁剪，替换「>8 帧清空」；MSE 追帧新增缓冲间隙检测跳播（整 GOP 裁剪留下的时间洞立即跳过，不再等 450ms 紧急跳播）；紧急跳播冷却 450ms→700ms，新增 lag>0.32s 时 1.25x 平滑追帧档。
+- 预期：抖动时表现为短暂整段跳帧（画面连续、不花屏），而不是反复冻 1 秒；稳态延迟维持 0.1–0.3s。
+
+## v3.2.0：修复视频读取线程优先级 API 误用（Priority out of range: -4）
+
+- v3.1.9 真机已能推送并启动 scrcpy-server（日志出现 Device: realme RMX3800），但随即报 `scrcpy 启动失败：Priority out of range: -4`。
+- 根因：`ScrcpySession` 用 `Thread.setPriority(-4)` 设置读取线程优先级；Java 线程优先级只接受 1–10，-4 是 `Process.setThreadPriority` 的常量，混用导致 IllegalArgumentException。
+- 修复：Java 层改为 `Thread.NORM_PRIORITY + 2`；OS 层优先级改在 `readVideoLoop` 线程内用 `Process.setThreadPriority(THREAD_PRIORITY_DISPLAY)` 并 try/catch 兜底（个别 ROM 拒绝负优先级时不影响投屏）。
+
+## v3.1.9：修复 sync 协议 ID 字节序（unknown command 53454e44）
+
+- v3.1.8 真机日志：`sync FAIL: unknown command 53454e44`。54 45 4e 44 相关线索说明设备把我们的 SEND 头识别成了 0x53454e44 这个未知命令：sync 协议的 ID 是 4 个 ASCII 字符按**小端 uint32** 存放（`MKID('S','E','N','D') = 'S' | 'E'<<8 | 'N'<<16 | 'D'<<24 = 0x444e4553`），之前把 `0x53454e44` 按小端写出，实际字节是 `"DNES"`，所以设备直接拒绝。
+- 修复：`AdbSync` 的 ID_SEND=0x444e4553、ID_DATA=0x41544144、ID_DONE=0x454e4f44，线上字节正好是 `"SEND"` / `"DATA"` / `"DONE"`；其余保持整包单 WRTE 推送与 FAIL 捕获。
+
+## v3.1.8：整包单次 WRTE 推送 scrcpy-server，修复第二块数据等不到确认
+
+- v3.1.7 真机日志：`ADB 写入等待确认超时（8000ms 未收到 OKAY，stream=2/61，payload=25112B）`——SEND 头和第一块（64KB）都收到了 OKAY，第二块 25112B 之后 adbd 不再回 OKAY；同时发现对端已 CLSE 但还有未读数据（例如 sync FAIL 响应）时，写线程看不到关闭信号，只会干等到超时。
+- 修复：`AdbSync` 把整个上传（SEND 头 + 全部 DATA 帧 + DONE）组装成一个缓冲区，`AdbStream.write` 一次调用发出。安装包内 scrcpy-server 约 90KB，远小于协商的 256KB max payload，因此整包作为 **单个 WRTE 包** 发送，只需一次 OKAY 确认，不再有「后续 WRTE 不被确认」的问题；数据块大小改为 32KB。
+- `AdbStream` 新增 `mPeerClosed`：收到对端 CLSE 立即唤醒等待中的写入方并报「ADB 流已被对端关闭」，不再干等 8 秒。
+- 推送失败时自动读取 sync 流里设备已返回的响应并附在错误里（`sync FAIL: <设备原因>` / `设备响应: ...`），便于定位路径、权限或协议格式问题。
+
+## v3.1.7：修复卡在「正在推送 scrcpy-server…」并补齐推送超时与分步诊断
+
+- 根因：v3.1.6 定位到卡在 ADB sync 推送阶段——`AdbStream.write` 等待对端 OKAY 没有超时，`AdbSync` 读取 sync 响应也是无限阻塞；同时推送时把 8 字节头、路径、每个 64KB 数据块拆成多次极小 WRTE，每一笔都要等一次 OKAY，在无线调试链路上极易卡死且界面无法反映。
+- 修复：`AdbStream` 写入等待 OKAY 增加 8 秒超时并报出 stream/payload 信息；`AdbSync` 把 SEND 头合并为一次写入、每个 DATA 块「8 字节头 + 数据」合并为一次写入，响应读取改为 15ms 轮询 + 12 秒总超时并识别对端关闭。
+- 推送过程分步上报页面：`打开 sync 通道 → 发送文件头 → 发送第 N 块（已发字节） → 发送完成标记，等待设备确认 → 推送完成`，任何一步卡住或失败都会直接显示在覆盖层与诊断文案里。
+- `ScrcpySession.stop()` 会关闭正在进行的 sync 流，旧会话被新连接替换时不会再残留卡死的推送线程。
+
+## v3.1.6：修复页面停在「正在连接手机画面…」不前进的问题
+
+- 根因：scrcpy 模式下页面首次探测 `/api/status` 只要有一次失败或超过 1.8 秒，就会误落到 MJPEG 的 `/stream` 分支；而 scrcpy 模式不产生 MJPEG 帧，页面此后既收不到图也不会报错，永远停在初始文案。另外 WebSocket 握手没有独立超时，握手卡住时同样不会进入失败诊断。
+- 修复：探测 `/api/status` 失败时不再降级 MJPEG，改为保持「正在连接」并每 0.7 秒重试；WebSocket 增加 5 秒握手超时（失败原因会写明 `websocket connect timeout (state=…)`）。
+- 连接过程中页面覆盖层实时显示手机端进度（`手机端阶段：推送 scrcpy-server / 启动服务进程 / 等待视频通道 / 视频头 / 编码参数 / 首帧`），ADB 断开会直接提示自动重连。
+- 修复切换标签页 / 网络恢复时重复触发重连把进行中的握手打断的问题；诊断信息拉取增加 4 秒超时，不再卡在「正在读取手机端诊断信息…」。
+
+## v3.1.5：修复 ADB 流控导致「推送 scrcpy-server 失败 / 连接中断」
+
+- 根因：上一版为了避免视频流积压，把 ADB 的 OKAY 确认延后到应用层读完才发，并强制「上一条 WRTE 没读完就再来一条 WRTE 就抛异常」。但 adbd 的 shell / sync 服务会连续下发多个 WRTE，结果连接线程直接抛 `StreamCorruptedException: ADB peer sent WRTE before the previous packet was acknowledged`，整条无线调试连接被自己的代码掐断，推送 scrcpy-server 随即失败。
+- 修复：恢复标准 ADB 流控——收到 WRTE 立即在连接线程回 OKAY，接收数据进入无上限队列由读取线程消费（不再限制只能有一条未确认 WRTE，也不再因为迟到/未知流的数据包断开整条连接）。
+- 写入侧仍严格遵守：每个 WRTE 等 adbd 回 OKAY 后再发下一条，避免被对端判定违规。
+- 连接守护、自动重连、页面自动等待重试、ADB 记录保留。
+
+## v3.1.4：修复点击投屏后无线调试断开导致的「无线调试尚未连接」
+
+- ADB 连接改为「已连接就复用」：不再先断开旧连接再连新端口，避免一次失败的重连把原本可用的无线调试连接杀掉。
+- 新增后台连接守护：连接一旦中断自动记录原因，并依次用上次成功端口、本机回环端口、自动扫描 32768–60999 端口重连（无线调试重启换端口也能自动找回）。
+- 投屏服务启动时不再因无线调试短暂断开就直接失败；浏览器请求视频流时会先在后台重连再启动 scrcpy-server；页面检测到无线调试断开后自动等待重试。
+- ADB 流收到已关闭流的迟到数据包不再连带关闭整条连接；连接失败遮罩新增「ADB 记录」，显示每次连接/断开的时间与原因。
+
+## v3.1.3：修复 Edge 下 H.265 / H.264 均无法解码，补齐手机端诊断信息
+
+- 视频参数（SPS/PPS、VPS/SPS/PPS）改为收齐后随首帧一起下发，兼容 ColorOS 把配置拆成多个包的情况；浏览器端对参数集去重，并兼容 Annex-B 与长度前缀两种格式。
+- 页面首次建 MSE 前就把 `<video>` 切到可见层，首帧前等待关键帧，避免隐藏元素不解码、非关键帧导致 MSE 卡死。
+- 切换编码时手机会主动停掉旧编码会话并关闭旧 WebSocket，解决 H.265 失败后回退 H.264 被旧连接占用的竞态；页面重试等待放宽。
+- 精简 scrcpy 编码器附加参数（只保留 1 秒关键帧间隔），降低 ColorOS 编码器拒绝配置的概率。
+- 失败遮罩现在直接显示 H.265 / H.264 各自的失败原因、手机端流程阶段、ADB 连接状态和 scrcpy 日志；scrcpy-server 意外退出会立即报错，不再只显示笼统的「浏览器无法解码」。
+
+## v3.1.2：一键配对（通知栏输一次配对码，不用填端口）
+
+- 首页新增「打开无线调试」「开发者选项」两个快捷按钮，直接跳到系统对应页面（ColorOS 若无独立无线调试页则回退到开发者选项并提示）。
+- 点「一键配对」/「一键开始投屏」时（首次只需允许一次通知权限）：
+  1. App 常驻一条「局域网投屏：输入配对码」通知，并自动跳去「无线调试」页面。
+  2. 在无线调试页点「使用配对码配对设备」，下拉通知栏，在通知上点「输入配对码」直接键入 6 位数字（和 Shizuku 的通知栏配对方式一样，不需要「通知使用权」权限）。
+  3. App 自己通过 mDNS 找配对端口和连接端口，自动配对、连接；不用再填 IP / 端口。
+  4. 从「一键开始投屏」进入时，连接成功后点通知或返回 App 就会自动开始投屏；从「一键配对」进入则只完成连接。
+- 自动配对失败时才退回原来的「手动填写」对话框（已自动填好已识别端口和已输入的配对码）。
+- 通知栏配对失败时通知本身带「重试 / 重新配对 / 取消」，不用回 App。
+
+## v3.1.2：修复「没有找到配对端口」
+
+- 重写 mDNS 发现逻辑，与 Shizuku 保持一致：兼容 IPv4 / IPv6 / 带 scope 的地址，只接受「地址属于本机网卡且该端口确实在 127.0.0.1 上被占用」的服务；区分配对/连接服务不再依赖可能重名的服务名；解析失败会自动重试。
+- 收到配对码时重启一次 mDNS 发现（带 300ms 间隔，避免 ColorOS 上 `FAILURE_ALREADY_ACTIVE`），并固定连 `127.0.0.1` 进行配对。
+- 2.5 秒内 mDNS 仍未给出配对端口时，自动扫描 127.0.0.1 临时端口段（32768-60999）作为兜底：找到候选端口后用短超时逐个尝试配对，再用其余候选端口兜底连接。
+- 诊断信息里增加 `mDNS=... scan=[...]` 状态，方便再次排查。
+
+## v3.1.2：修复 Edge 下「当前浏览器无法解码视频」/ H.265 无法回退 H.264
+
+- 原因一：浏览器关闭 H.265 WebSocket 后立即连接 H.264，手机端旧连接关闭回调尚未处理，导致 H.264 请求被当成「其他页面正在使用另一种视频编码」拒绝，最终误报浏览器无法解码。现在手机端收到另一编码请求时会主动停止旧编码会话并切换到请求的编码，同时关闭旧编码的 WebSocket。
+- 原因二：scrcpy 会话启动 + 首帧时间可能超过原来的 2.8 秒 WebSocket 配置超时，导致连接被提前判失败并连续超时。已把配置等待放宽到 9 秒、首帧等待放宽到 8 秒；编码回退之间增加 180ms 间隔。
+- H.265 探测列表补充 `.90` 约束的常见 codec string（如 `hvc1.1.6.L150.90`），Edge 支持 HEVC MSE 时优先 H.265，否则自动 H.264，不再显示误报。
+
+## 首次使用（只需配对一次）
+
+1. 手机装好 APK，连上与电脑同一个 Wi-Fi（手机开热点也可以）。
+2. 打开「局域网投屏」，点**一键配对**（或直接点主按钮「一键开始投屏」）：
+   - 第一次只请求「通知权限」（用于显示可输入配对码的通知），没有其他特殊权限。
+   - 允许后 App 自动打开「无线调试」页；打开无线调试开关，点「使用配对码配对设备」。
+   - 下拉通知栏，在「局域网投屏：输入配对码」通知上点**输入配对码**，直接键入弹窗里的 6 位数字发送。
+   - 通知变为「无线调试已连接」即完成，端口全程自动识别，无需手填。
+3. 如果自动流程没走通，可点首页「手动填写」：选填已识别端口后点「配对并连接」；或点「打开无线调试」/「开发者选项」重新进入系统页面。
+4. 建议点「应用设置」→ 耗电管理/电池 → 允许后台运行、自启动，避免 ColorOS 回收前台服务。
+
+> 系统关闭无线调试、重启手机或系统更换端口后，需要重新打开无线调试；回 App 点「连接」或直接点「一键开始投屏」通常会自动重连，配对失效时重新走一次一键配对即可。
+
+## 开始投屏
+
+1. 已连接无线调试时，点 **一键开始投屏**（首次会请求通知权限，允许即可）。无需系统录屏弹窗，也不会跳到 Shizuku。
+2. 页面显示访问地址（如 `http://192.168.1.23:8080`，端口从 8080 起自动尝试 8080–8091），在电脑 Chrome / Edge 地址栏打开。
+3. 页面自动选择 H.265 → H.264；右上角显示当前通道与分辨率/FPS；右上角「画面设置」可调分辨率（540p/720p/960p/1080p/原生）、帧率（5–60）、码率（自动/手动 2–100 Mbps）。
+4. 浏览器操作：
+   - 单击＝点按；按住拖动＝连续触控滑动；长按＝长按；右键＝返回
+   - 底部三大金刚键：返回 / 主页 / 多任务
+   - 左侧快捷：音量−、音量+、通知栏、控制中心、截屏
+   - 右侧快捷：画面设置、输入文字、锁屏、全屏、重连
+5. 结束时在 App 点 **停止投屏** 或通知栏停止。
+
+## 故障排查
+
+- 页面底部「诊断信息」可查看：无线调试连接/配对状态、已保存端口、本机 IPv4、最近崩溃/系统退出记录，可一键复制。
+- 手机 App 提示「等待 scrcpy 视频通道超时」：看诊断信息中的 ADB 状态；重新打开系统无线调试后回 App 点「连接」或重新配对。
+- 若浏览器只支持 H.264 或 HEVC 不支持，页面自动改连 H.264；两种编码都提示不支持时请换新版 Chrome / Edge。
+- 仅可信局域网使用：投屏期间同一网络内知道地址的设备都可查看并操作手机。
+
+## 源码与许可
+
+- `scrcpy-server 3.1`：Genymobile scrcpy（Apache-2.0）
+- `libadb-android`：libadb-android / scrcpy-android（GPL-3.0-or-later OR Apache-2.0；含本工程为 Java 8 所做的最小兼容修改）
+- SPAKE2：`spake2-android`（Apache-2.0）源码直接编译
+- Conscrypt 2.6.1 native 库（Apache-2.0）、BouncyCastle 1.84（MIT 风格 Bouncy Castle License）
+- 构建：`./build-apk.sh`（无 Gradle，JDK 17 + Android SDK build-tools 34.0.0）
+
+## Windows 轻客户端（实验版，可选）
+
+浏览器入口不变；另提供原生 Windows x64 客户端用于对比延迟和流畅度：`dist/LanMirrorClient-v1.0.0-win64.zip`（自包含，无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，填写手机页面显示的地址（如 `192.168.1.23:8080`）连接；手机端继续使用现有 v4.4.0 APK，无需重装。
+
+- 技术栈：C# .NET 8 WinForms + SDL2 2.32.10（D3D 呈现、关闭 vsync）+ FFmpeg 8.1（H.264/HEVC 软解，低延迟单线程）+ FFmpeg.AutoGen
+- 支持：点击/连续拖动（含鼠标滑出画框）、滚轮滑动、右键返回/中键主页、基础键盘与 Ctrl+V、文字输入框、熄屏/亮屏、全屏（F11）、横竖屏自动适配窗口比例
+- 状态栏：分辨率/FPS、解码耗时、收到包到 SDL 上屏耗时、/api/ping RTT、丢帧计数
+- 首版仅视频与操控，不含音频、UHID 键盘、AV1；兼容模式可看画面但连续触控仅增强模式可用
+- 重新打包：`./build-client.sh 1.0.0`（需要 .NET 8 SDK；输出 `build/win-client/publish` 与 `dist/LanMirrorClient-v1.0.0-win64.zip`）
+- 客户端说明：`client-windows/README.md`；用户说明随压缩包附带 `使用说明.txt`
