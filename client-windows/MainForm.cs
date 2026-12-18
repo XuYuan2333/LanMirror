@@ -1,25 +1,33 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Forms;
 using LanMirrorClient.Core;
 using LanMirrorClient.Native;
+using LanMirrorClient.UI;
 
 namespace LanMirrorClient;
 
 public sealed class MainForm : Form
 {
-    private readonly Panel _topPanel;
-    private readonly Panel _videoPanel;
-    private readonly StatusStrip _statusBar;
-    private readonly ToolStripStatusLabel _statusLeft;
-    private readonly ToolStripStatusLabel _statusRight;
-    private readonly TextBox _addrBox;
-    private readonly ComboBox _codecBox;
-    private readonly Button _connectBtn;
-    private readonly Button _screenBtn;
-    private readonly Button _fullBtn;
+    private readonly Panel _header;
+    private readonly BrandView _brand;
+    private readonly StatusPill _statusPill;
+    private readonly AddressField _addrField;
+    private readonly PickerButton _codecPicker;
+    private readonly PillButton _connectBtn;
+    private readonly Panel _body;
+    private readonly RoundedPanel _videoFrame;
+    private readonly VideoPanel _videoPanel;
+    private readonly VideoOverlay _overlay;
+    private readonly Panel _dockWrap;
+    private readonly RoundedPanel _dockPanel;
+    private readonly DockButton _screenBtn;
+    private readonly DockButton _fullBtn;
+    private readonly FooterPanel _footer;
+    private readonly ContextMenuStrip _codecMenu;
     private readonly System.Windows.Forms.Timer _statsTimer;
     private readonly ToolTip _tips = new();
     private readonly FramePool _pool = new();
@@ -33,16 +41,22 @@ public sealed class MainForm : Form
     private string _toastText = "";
     private long _toastUntilTicks;
     private bool _screenOff;
+    private int _codecIndex;
 
     private bool _fullscreen;
     private FormBorderStyle _prevBorder;
     private FormWindowState _prevState;
     private Rectangle _prevBounds;
+    private Padding _prevBodyPadding;
+    private int _prevFrameRadius;
+    private int _prevFrameBorder;
     private int _lastOrientation;
 
     private long _lastStatsTicks;
     private long _lastPresented;
     private int _lastFps;
+
+    private static readonly string[] CodecLabels = { "自动", "H.264", "H.265" };
 
     private static readonly Dictionary<Keys, int> KeyMap = new()
     {
@@ -64,77 +78,209 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "LanMirror 轻客户端";
+        Text = "LanMirror · 原生投屏";
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(11, 18, 32);
-        ForeColor = Color.FromArgb(226, 232, 240);
-        Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+        BackColor = Theme.Bg;
+        ForeColor = Theme.Text;
+        Font = Theme.MakeFont(9f);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96F, 96F);
         KeyPreview = true;
-        MinimumSize = new Size(360, 520);
-        ClientSize = new Size(460, 880);
+        MinimumSize = new Size(380, 560);
+        ClientSize = new Size(440, 900);
         DoubleBuffered = true;
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
         _settingsPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "LanMirrorClient", "settings.json");
 
-        _topPanel = new Panel
+        // --------------------------------------------------------------
+        // Header: brand + status, then address + codec + connect
+        // --------------------------------------------------------------
+        _header = new Panel
         {
             Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.FromArgb(15, 23, 42),
-            Padding = new Padding(10, 7, 10, 6)
+            Height = 96,
+            BackColor = Theme.Bg,
+            Padding = new Padding(16, 10, 16, 8)
         };
-        var stack = new TableLayoutPanel
+        _header.Paint += (_, e) =>
         {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            using var pen = new Pen(Theme.BorderSoft, 1f);
+            e.Graphics.DrawLine(pen, 16, _header.Height - 1, _header.Width - 16, _header.Height - 1);
+        };
+
+        var headerGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 2,
+            BackColor = Theme.Bg,
             Margin = Padding.Empty,
-            Padding = Padding.Empty,
-            BackColor = Color.Transparent
+            Padding = Padding.Empty
         };
-        stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        headerGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+        headerGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 46F));
 
-        var row1 = new FlowLayoutPanel
+        var brandRow = new TableLayoutPanel
         {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = true,
-            FlowDirection = FlowDirection.LeftToRight,
-            Margin = new Padding(0, 0, 0, 3),
-            Padding = Padding.Empty,
-            BackColor = Color.Transparent
-        };
-        var row2 = new FlowLayoutPanel
-        {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = true,
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Theme.Bg,
             Margin = Padding.Empty,
-            Padding = Padding.Empty,
-            BackColor = Color.Transparent
+            Padding = Padding.Empty
         };
+        brandRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        brandRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108F));
+        brandRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
-        var addrLabel = new Label
+        _brand = new BrandView { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        _statusPill = new StatusPill { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 2) };
+        brandRow.Controls.Add(_brand, 0, 0);
+        brandRow.Controls.Add(_statusPill, 1, 0);
+
+        var connRow = new TableLayoutPanel
         {
-            Text = "地址", AutoSize = true, ForeColor = Color.FromArgb(148, 163, 184),
-            Margin = new Padding(0, 6, 4, 0), BackColor = Color.Transparent
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 1,
+            BackColor = Theme.Bg,
+            Margin = new Padding(0, 8, 0, 0),
+            Padding = Padding.Empty
         };
-        _addrBox = new TextBox
+        connRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        connRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 102F));
+        connRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 80F));
+        connRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+        _addrField = new AddressField { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 8, 0) };
+        _codecPicker = new PickerButton { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 8, 0), DisplayText = CodecLabels[0] };
+        _connectBtn = new PillButton
         {
-            Width = 150, BorderStyle = BorderStyle.FixedSingle,
-            BackColor = Color.FromArgb(11, 18, 32), ForeColor = Color.FromArgb(241, 245, 249),
-            PlaceholderText = "手机 IP:8080", Margin = new Padding(0, 2, 8, 4)
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+            Text = "连接",
+            Variant = PillButtonVariant.Primary,
+            SurfaceColor = Theme.Bg
         };
-        _addrBox.KeyDown += (_, e) =>
+        connRow.Controls.Add(_addrField, 0, 0);
+        connRow.Controls.Add(_codecPicker, 1, 0);
+        connRow.Controls.Add(_connectBtn, 2, 0);
+
+        headerGrid.Controls.Add(brandRow, 0, 0);
+        headerGrid.Controls.Add(connRow, 0, 1);
+        _header.Controls.Add(headerGrid);
+
+        // --------------------------------------------------------------
+        // Video surface + connection overlay
+        // --------------------------------------------------------------
+        _body = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Theme.Bg,
+            Padding = new Padding(16, 2, 16, 10)
+        };
+        _videoFrame = new RoundedPanel
+        {
+            Dock = DockStyle.Fill,
+            CornerRadius = 14,
+            FillColor = Theme.VideoBg,
+            BorderColor = Theme.Border,
+            BorderWidth = 1,
+            Padding = new Padding(1)
+        };
+        _videoPanel = new VideoPanel { Dock = DockStyle.Fill, BackColor = Theme.VideoBg };
+        _overlay = new VideoOverlay { Dock = DockStyle.Fill };
+        _videoFrame.Controls.Add(_videoPanel);
+        _videoFrame.Controls.Add(_overlay);
+        _overlay.BringToFront();
+        _body.Controls.Add(_videoFrame);
+
+        // --------------------------------------------------------------
+        // Bottom dock: Android navigation + screen/text/fullscreen
+        // --------------------------------------------------------------
+        _dockWrap = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 60,
+            BackColor = Theme.Bg,
+            Padding = new Padding(16, 2, 16, 8)
+        };
+        _dockPanel = new RoundedPanel
+        {
+            Dock = DockStyle.Fill,
+            CornerRadius = 14,
+            FillColor = Theme.Panel,
+            BorderColor = Theme.Border,
+            BorderWidth = 1,
+            Padding = new Padding(4, 3, 4, 3)
+        };
+        var dockGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 6,
+            RowCount = 1,
+            BackColor = Theme.Panel,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        for (int i = 0; i < 6; i++)
+            dockGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16.6667F));
+        dockGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+        var backBtn = MakeDockButton(DockIconKind.Back, "返回");
+        var homeBtn = MakeDockButton(DockIconKind.Home, "主页");
+        var recentBtn = MakeDockButton(DockIconKind.Recents, "任务");
+        _screenBtn = MakeDockButton(DockIconKind.Screen, "熄屏");
+        var textBtn = MakeDockButton(DockIconKind.Text, "文字");
+        _fullBtn = MakeDockButton(DockIconKind.Fullscreen, "全屏");
+        _tips.SetToolTip(backBtn, "返回（右键 / Esc）");
+        _tips.SetToolTip(homeBtn, "主页（中键）");
+        _tips.SetToolTip(recentBtn, "最近任务");
+        _tips.SetToolTip(_screenBtn, "手机熄屏 / 亮屏");
+        _tips.SetToolTip(textBtn, "输入文字（Ctrl+V 可直接粘贴）");
+        _tips.SetToolTip(_fullBtn, "全屏 / 退出全屏（F11）");
+        _tips.SetToolTip(_videoPanel, "左键点击/拖动 = 触控\n右键 = 返回，中键 = 主页，滚轮 = 滑动\nF11 = 全屏，Ctrl+V = 粘贴文字");
+
+        backBtn.Click += (_, _) => { Nav("back"); FocusVideo(); };
+        homeBtn.Click += (_, _) => { Nav("home"); FocusVideo(); };
+        recentBtn.Click += (_, _) => { Nav("recents"); FocusVideo(); };
+        _screenBtn.Click += (_, _) => { ToggleScreen(); FocusVideo(); };
+        textBtn.Click += (_, _) => { OpenTextDialog(); FocusVideo(); };
+        _fullBtn.Click += (_, _) => { ToggleFullscreen(); FocusVideo(); };
+
+        DockButton[] dockButtons = { backBtn, homeBtn, recentBtn, _screenBtn, textBtn, _fullBtn };
+        for (int i = 0; i < dockButtons.Length; i++)
+            dockGrid.Controls.Add(dockButtons[i], i, 0);
+        _dockPanel.Controls.Add(dockGrid);
+        _dockWrap.Controls.Add(_dockPanel);
+
+        _footer = new FooterPanel { Dock = DockStyle.Bottom };
+
+        Controls.Add(_body);
+        Controls.Add(_dockWrap);
+        Controls.Add(_footer);
+        Controls.Add(_header);
+
+        // --------------------------------------------------------------
+        // Codec picker menu
+        // --------------------------------------------------------------
+        _codecMenu = new ContextMenuStrip
+        {
+            Renderer = new DarkMenuRenderer(),
+            BackColor = Theme.Panel,
+            ForeColor = Theme.Text,
+            ShowImageMargin = false,
+            ShowCheckMargin = false,
+            Padding = new Padding(4),
+            Font = Theme.MakeFont(9f)
+        };
+        _codecMenu.Opening += (_, _) => BuildCodecMenu();
+
+        _addrField.Input.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Enter)
             {
@@ -143,137 +289,129 @@ public sealed class MainForm : Form
                 BeginConnect();
             }
         };
-
-        _connectBtn = MakeButton("连接", 60, primary: true);
         _connectBtn.Click += (_, _) => { ToggleConnect(); FocusVideo(); };
-        _connectBtn.Margin = new Padding(0, 1, 8, 4);
+        _codecPicker.Click += (_, _) => ShowCodecMenu();
 
-        var codecLabel = new Label
-        {
-            Text = "编码", AutoSize = true, ForeColor = Color.FromArgb(148, 163, 184),
-            Margin = new Padding(0, 6, 4, 0), BackColor = Color.Transparent
-        };
-        _codecBox = new ComboBox
-        {
-            Width = 112, DropDownStyle = ComboBoxStyle.DropDownList,
-            BackColor = Color.FromArgb(11, 18, 32), ForeColor = Color.FromArgb(241, 245, 249),
-            FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 2, 0, 4)
-        };
-        _codecBox.Items.AddRange(new object[] { "自动 (H.264)", "H.264", "H.265" });
-        _codecBox.SelectedIndex = 0;
-        _codecBox.SelectedIndexChanged += (_, _) =>
-        {
-            if (_loadingSettings) return;
-            SaveSettings();
-            if (_connection != null) BeginConnect();
-        };
+        _videoPanel.Resize += (_, _) => _video?.NotifyViewportChanged();
 
-        row1.Controls.Add(addrLabel);
-        row1.Controls.Add(_addrBox);
-        row1.Controls.Add(_connectBtn);
-        row1.Controls.Add(codecLabel);
-        row1.Controls.Add(_codecBox);
-
-        var backBtn = MakeButton("返回", 46);
-        backBtn.Click += (_, _) => { Nav("back"); FocusVideo(); };
-        var homeBtn = MakeButton("主页", 46);
-        homeBtn.Click += (_, _) => { Nav("home"); FocusVideo(); };
-        var recentBtn = MakeButton("任务", 46);
-        recentBtn.Click += (_, _) => { Nav("recents"); FocusVideo(); };
-        _screenBtn = MakeButton("熄屏", 46);
-        _screenBtn.Click += (_, _) => { ToggleScreen(); FocusVideo(); };
-        var textBtn = MakeButton("输入文字", 68);
-        textBtn.Click += (_, _) => { OpenTextDialog(); FocusVideo(); };
-        _fullBtn = MakeButton("全屏", 46);
-        _fullBtn.Click += (_, _) => { ToggleFullscreen(); FocusVideo(); };
-
-        foreach (var b in new[] { backBtn, homeBtn, recentBtn, _screenBtn, textBtn, _fullBtn })
-        {
-            b.Margin = new Padding(0, 0, 4, 0);
-            row2.Controls.Add(b);
-        }
-        backBtn.Margin = new Padding(0, 0, 4, 0);
-
-        stack.Controls.Add(row1, 0, 0);
-        stack.Controls.Add(row2, 0, 1);
-        _topPanel.Controls.Add(stack);
-
-        _statusBar = new StatusStrip
-        {
-            Dock = DockStyle.Bottom,
-            BackColor = Color.FromArgb(11, 18, 32),
-            ForeColor = Color.FromArgb(203, 213, 225),
-            SizingGrip = false,
-            Padding = new Padding(8, 0, 8, 0),
-            Renderer = new DarkStatusRenderer()
-        };
-        _statusLeft = new ToolStripStatusLabel
-        {
-            Text = "未连接", ForeColor = Color.FromArgb(203, 213, 225),
-            TextAlign = ContentAlignment.MiddleLeft, Spring = false
-        };
-        _statusRight = new ToolStripStatusLabel
-        {
-            Text = "", ForeColor = Color.FromArgb(148, 163, 184),
-            TextAlign = ContentAlignment.MiddleRight, Spring = true
-        };
-        _statusBar.Items.Add(_statusLeft);
-        _statusBar.Items.Add(_statusRight);
-
-        _videoPanel = new Panel
-        {
-            Dock = DockStyle.Fill,
-            BackColor = Color.Black,
-            TabStop = false
-        };
-
-        Controls.Add(_videoPanel);
-        Controls.Add(_statusBar);
-        Controls.Add(_topPanel);
-
-        _tips.SetToolTip(_videoPanel,
-            "左键点击/拖动 = 触控\n右键 = 返回，中键 = 主页，滚轮 = 滑动\nF11 = 全屏，Esc = 返回，Ctrl+V = 粘贴文字");
-
-        _statsTimer = new System.Windows.Forms.Timer { Interval = 400 };
+        _statsTimer = new System.Windows.Forms.Timer { Interval = 200 };
         _statsTimer.Tick += (_, _) => RefreshStatus();
         _statsTimer.Start();
         _lastStatsTicks = Stopwatch.GetTimestamp();
 
         LoadSettings();
+        UpdateCodecText();
+        UpdateConnectUi(false);
+        UpdateScreenButton();
 
         Shown += OnFormShown;
         FormClosing += OnFormClosing;
         KeyDown += OnFormKeyDown;
         KeyPress += OnFormKeyPress;
-        Resize += (_, _) => _video?.PollEvents();
     }
 
-    private static Button MakeButton(string text, int width, bool primary = false)
+    private DockButton MakeDockButton(DockIconKind icon, string label)
     {
-        var b = new NoFocusButton
+        return new DockButton
         {
-            Text = text,
-            Width = width,
-            Height = 28,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = primary ? Color.FromArgb(16, 185, 129) : Color.FromArgb(30, 41, 59),
-            ForeColor = primary ? Color.FromArgb(5, 46, 34) : Color.FromArgb(226, 232, 240),
-            TabStop = false,
-            UseVisualStyleBackColor = false,
-            Padding = Padding.Empty,
-            AutoSize = false
+            Icon = icon,
+            LabelText = label,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(2, 0, 2, 0),
+            BackColor = Theme.Panel
         };
-        b.FlatAppearance.BorderSize = primary ? 0 : 1;
-        b.FlatAppearance.BorderColor = Color.FromArgb(51, 65, 85);
-        b.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(52, 211, 153) : Color.FromArgb(51, 65, 85);
-        b.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(5, 150, 105) : Color.FromArgb(71, 85, 105);
-        return b;
+    }
+
+    private void UpdateCodecText()
+    {
+        _codecPicker.DisplayText = CodecLabels[Math.Clamp(_codecIndex, 0, 2)];
+    }
+
+    private void ShowCodecMenu()
+    {
+        BuildCodecMenu();
+        _codecMenu.Show(_codecPicker, new Point(0, _codecPicker.Height + 4));
+    }
+
+    private void BuildCodecMenu()
+    {
+        _codecMenu.Items.Clear();
+        string[] labels = { "自动（优先 H.264）", "H.264 · 最低延迟", "H.265 · 更高画质" };
+        for (int i = 0; i < labels.Length; i++)
+        {
+            int index = i;
+            bool selected = i == _codecIndex;
+            var item = new ToolStripMenuItem((selected ? "✓  " : "    ") + labels[i])
+            {
+                ForeColor = selected ? Theme.Accent : Theme.Text,
+                Padding = new Padding(8, 6, 8, 6),
+                Tag = i
+            };
+            item.Click += (_, _) => SelectCodec(index);
+            _codecMenu.Items.Add(item);
+        }
+    }
+
+    private void SelectCodec(int index)
+    {
+        if (index < 0 || index > 2) return;
+        if (_codecIndex == index) return;
+        _codecIndex = index;
+        UpdateCodecText();
+        SaveSettings();
+        if (_connection != null) BeginConnect();
+        FocusVideo();
+    }
+
+    private void UpdateConnectUi(bool active)
+    {
+        _connectBtn.Text = active ? "断开" : "连接";
+        _connectBtn.Variant = active ? PillButtonVariant.Danger : PillButtonVariant.Primary;
+        _connectBtn.Invalidate();
+    }
+
+    private void UpdateScreenButton()
+    {
+        _screenBtn.LabelText = _screenOff ? "亮屏" : "熄屏";
+        _screenBtn.Icon = _screenOff ? DockIconKind.ScreenOn : DockIconKind.Screen;
+    }
+
+    // ------------------------------------------------------------------
+    // Window chrome
+    // ------------------------------------------------------------------
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    private static void ApplyDarkChrome(IntPtr handle)
+    {
+        try
+        {
+            int dark = 1;
+            // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+), 19 = older builds.
+            if (DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int)) != 0)
+                DwmSetWindowAttribute(handle, 19, ref dark, sizeof(int));
+        }
+        catch { }
+        try
+        {
+            int round = 2; // DWMWCP_ROUND (Windows 11)
+            DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
+        }
+        catch { }
+        try
+        {
+            // DWMWA_BORDER_COLOR = 34; COLORREF is 0x00BBGGRR.
+            int border = Theme.Border.R | (Theme.Border.G << 8) | (Theme.Border.B << 16);
+            DwmSetWindowAttribute(handle, 34, ref border, sizeof(int));
+        }
+        catch { }
     }
 
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        TryEnableDarkTitleBar();
+        ApplyDarkChrome(Handle);
     }
 
     // ------------------------------------------------------------------
@@ -284,7 +422,7 @@ public sealed class MainForm : Form
     {
         try
         {
-            _video = new SdlVideoHost(this, _videoPanel, _pool);
+            _video = new SdlVideoHost(_videoPanel, _pool);
             _video.OnTouch = (phase, nx, ny) => _connection?.SendTouch(phase, nx, ny);
             _video.OnKeyAction = action => Nav(action);
             _video.OnSwipe = (x1, y1, x2, y2, ms) => _connection?.SendSwipe(x1, y1, x2, y2, ms);
@@ -303,12 +441,13 @@ public sealed class MainForm : Form
             MessageBox.Show(this,
                 "无法初始化视频渲染：" + ex.Message +
                 "\n\n请确认 SDL2.dll 与 FFmpeg 的 DLL 和 LanMirrorClient.exe 在同一目录。",
-                "LanMirror 轻客户端", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                "LanMirror", MessageBoxButtons.OK, MessageBoxIcon.Error);
             BeginInvoke(Close);
             return;
         }
+        _video?.NotifyViewportChanged();
 
-        if (_addrBox.Text.Trim().Length > 0)
+        if (_addrField.Input.Text.Trim().Length > 0)
         {
             BeginInvoke(BeginConnect);
         }
@@ -333,6 +472,7 @@ public sealed class MainForm : Form
         try { _statsTimer.Stop(); _statsTimer.Dispose(); } catch { }
         try { _video?.Dispose(); } catch { }
         try { _pool.Dispose(); } catch { }
+        try { _codecMenu.Dispose(); } catch { }
     }
 
     // ------------------------------------------------------------------
@@ -348,20 +488,22 @@ public sealed class MainForm : Form
     private void BeginConnect()
     {
         DisconnectInternal("正在连接…");
-        if (!TryParseAddress(_addrBox.Text, out string host, out int port))
+        string raw = _addrField.Input.Text;
+        if (!TryParseAddress(raw, out string host, out int port))
         {
-            _stateText = "地址格式不对，请输入 手机IP:8080";
-            _addrBox.Focus();
-            _addrBox.SelectAll();
+            _stateText = "地址格式不对";
+            ShowToastOnUi("请输入手机 IP:8080（只填 IP 默认端口 8080）");
+            _addrField.Input.Focus();
+            _addrField.Input.SelectAll();
             return;
         }
-        string codec = _codecBox.SelectedIndex == 2 ? "hevc" : "avc";
+        string codec = _codecIndex == 2 ? "hevc" : "avc";
         _lastOrientation = 0;
         _lastPresented = 0;
         _lastFps = 0;
         _lastStatsTicks = Stopwatch.GetTimestamp();
         _screenOff = false;
-        _screenBtn.Text = "熄屏";
+        UpdateScreenButton();
 
         PhoneConnection? conn = null;
         var callbacks = new ConnectionCallbacks
@@ -375,22 +517,17 @@ public sealed class MainForm : Form
             },
             OnStatus = s => PostIfCurrent(conn, () => _stateText = s),
             OnToast = s => PostIfCurrent(conn, () => ShowToastOnUi(s)),
-            OnConfig = (codecName, w, h) => PostIfCurrent(conn, () =>
-            {
-                // Target fps is not in OnConfig; leave measured FPS as truth.
-            })
+            OnConfig = (codecName, w, h) => PostIfCurrent(conn, () => { })
         };
         conn = new PhoneConnection(host, port, codec, _pool, callbacks);
         _connection = conn;
-        _connectBtn.Text = "断开";
-        _connectBtn.BackColor = Color.FromArgb(239, 68, 68);
-        _connectBtn.ForeColor = Color.White;
-        _connectBtn.FlatAppearance.MouseOverBackColor = Color.FromArgb(248, 113, 113);
+        UpdateConnectUi(true);
         _stateText = "正在连接 " + host + ":" + port + "…";
-        _addrBox.Text = host + ":" + port;
+        _addrField.Input.Text = host + ":" + port;
         SaveSettings();
         LogLine("connect " + host + ":" + port + " codec=" + codec);
         conn.Start();
+        RefreshStatus();
         FocusVideo();
     }
 
@@ -402,15 +539,12 @@ public sealed class MainForm : Form
         {
             try { conn.Dispose(); } catch { }
         }
-        _video?.ClearPending();
-        _connectBtn.Text = "连接";
-        _connectBtn.BackColor = Color.FromArgb(16, 185, 129);
-        _connectBtn.ForeColor = Color.FromArgb(5, 46, 34);
-        _connectBtn.FlatAppearance.MouseOverBackColor = Color.FromArgb(52, 211, 153);
+        _video?.ClearVideo();
+        UpdateConnectUi(false);
         _stateText = state;
-        _statusRight.Text = "";
         _screenOff = false;
-        _screenBtn.Text = "熄屏";
+        UpdateScreenButton();
+        RefreshStatus();
     }
 
     private void PostIfCurrent(PhoneConnection? conn, Action action)
@@ -423,6 +557,7 @@ public sealed class MainForm : Form
                 if (IsDisposed || Disposing) return;
                 if (!ReferenceEquals(_connection, conn)) return;
                 action();
+                RefreshStatus();
             });
         }
         catch { }
@@ -445,7 +580,7 @@ public sealed class MainForm : Form
         if (conn == null) { ShowToastOnUi("请先连接手机"); return; }
         _screenOff = !_screenOff;
         conn.SendKeyAction(_screenOff ? "screen_off" : "screen_on");
-        _screenBtn.Text = _screenOff ? "亮屏" : "熄屏";
+        UpdateScreenButton();
     }
 
     private void OpenTextDialog()
@@ -457,28 +592,80 @@ public sealed class MainForm : Form
             Text = "发送文字到手机",
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
-            MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false,
-            BackColor = Color.FromArgb(15, 23, 42), ForeColor = Color.FromArgb(226, 232, 240),
-            Font = Font, ClientSize = new Size(360, 96)
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+            BackColor = Theme.Bg,
+            ForeColor = Theme.Text,
+            Font = Theme.MakeFont(9f),
+            ClientSize = new Size(384, 164)
+        };
+        dlg.HandleCreated += (_, _) => ApplyDarkChrome(dlg.Handle);
+
+        var label = new Label
+        {
+            Text = "输入要发送到手机的文字",
+            AutoSize = true,
+            ForeColor = Theme.Sub,
+            BackColor = Theme.Bg,
+            Left = 16,
+            Top = 14
+        };
+        var box = new RoundedPanel
+        {
+            Left = 16, Top = 38, Width = 352, Height = 72,
+            CornerRadius = 10,
+            FillColor = Color.FromArgb(11, 19, 33),
+            BorderColor = Theme.Border,
+            Padding = new Padding(10)
         };
         var tb = new TextBox
         {
-            Left = 12, Top = 12, Width = 336,
-            BackColor = Color.FromArgb(11, 18, 32), ForeColor = Color.White,
-            BorderStyle = BorderStyle.FixedSingle
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            BorderStyle = BorderStyle.None,
+            BackColor = Color.FromArgb(11, 19, 33),
+            ForeColor = Theme.Text,
+            Font = Theme.MakeFont(9.5f),
+            ScrollBars = ScrollBars.Vertical,
+            AcceptsReturn = true
         };
-        var ok = MakeButton("发送", 64, primary: true);
-        ok.Left = 284; ok.Top = 52;
-        var cancel = MakeButton("取消", 64);
-        cancel.Left = 214; cancel.Top = 52;
-        cancel.DialogResult = DialogResult.Cancel;
+        tb.Enter += (_, _) => box.BorderColor = Theme.Accent;
+        tb.Leave += (_, _) => box.BorderColor = Theme.Border;
+        box.Controls.Add(tb);
+
+        var ok = new PillButton
+        {
+            Text = "发送", Width = 76, Height = 34,
+            Variant = PillButtonVariant.Primary, SurfaceColor = Theme.Bg
+        };
+        var cancel = new PillButton
+        {
+            Text = "取消", Width = 76, Height = 34,
+            Variant = PillButtonVariant.Secondary, SurfaceColor = Theme.Bg
+        };
+        ok.Left = 292; ok.Top = 120;
+        cancel.Left = 208; cancel.Top = 120;
+        cancel.Click += (_, _) => { dlg.DialogResult = DialogResult.Cancel; };
         ok.Click += (_, _) => { dlg.DialogResult = DialogResult.OK; };
-        dlg.AcceptButton = ok;
-        dlg.CancelButton = cancel;
-        dlg.Controls.Add(tb);
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                e.Handled = true;
+                dlg.DialogResult = DialogResult.Cancel;
+            }
+            else if (e.Control && e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                if (tb.Text.Length > 0) dlg.DialogResult = DialogResult.OK;
+            }
+        };
+        dlg.Shown += (_, _) => tb.Focus();
+        dlg.Controls.Add(label);
+        dlg.Controls.Add(box);
         dlg.Controls.Add(ok);
         dlg.Controls.Add(cancel);
-        dlg.Shown += (_, _) => tb.Focus();
         if (dlg.ShowDialog(this) == DialogResult.OK && tb.Text.Length > 0)
         {
             conn.SendText(tb.Text);
@@ -545,14 +732,15 @@ public sealed class MainForm : Form
     private void AutoFitWindow(int vw, int vh)
     {
         var wa = Screen.FromControl(this).WorkingArea;
-        int extra = Math.Max(80, Height - _videoPanel.Height);
-        double maxVidW = vw > vh ? wa.Width * 0.86 : Math.Min(wa.Width * 0.55, 620);
-        double maxVidH = Math.Max(240, wa.Height * 0.90 - extra);
-        double scale = Math.Min(maxVidW / vw, maxVidH / vh);
+        int chromeX = 34;
+        int chromeY = Math.Max(120, Height - _videoPanel.Height);
+        double availW = wa.Width * (vw > vh ? 0.86 : 0.55);
+        double availH = Math.Max(260, wa.Height * 0.90 - chromeY);
+        double maxVidW = Math.Max(220, availW - chromeX);
+        double scale = Math.Min(maxVidW / vw, availH / vh);
         int cw = Math.Max(340, (int)Math.Round(vw * scale));
         int ch = Math.Max(240, (int)Math.Round(vh * scale));
-        int bars = _topPanel.Height + _statusBar.Height;
-        ClientSize = new Size(cw, ch + bars);
+        ClientSize = new Size(cw + chromeX, ch + chromeY);
         int outerW = Width, outerH = Height;
         int x = wa.Left + Math.Max(0, (wa.Width - outerW) / 2);
         int y = wa.Top + Math.Max(0, (wa.Height - outerH) / 2);
@@ -566,29 +754,44 @@ public sealed class MainForm : Form
             _prevBorder = FormBorderStyle;
             _prevState = WindowState;
             _prevBounds = Bounds;
-            _topPanel.Visible = false;
-            _statusBar.Visible = false;
+            _prevBodyPadding = _body.Padding;
+            _prevFrameRadius = _videoFrame.CornerRadius;
+            _prevFrameBorder = _videoFrame.BorderWidth;
+
+            _header.Visible = false;
+            _dockWrap.Visible = false;
+            _footer.Visible = false;
+            _body.Padding = Padding.Empty;
+            _videoFrame.CornerRadius = 0;
+            _videoFrame.BorderWidth = 0;
+
             FormBorderStyle = FormBorderStyle.None;
             WindowState = FormWindowState.Normal;
             var scr = Screen.FromControl(this);
             Bounds = scr.Bounds;
             _fullscreen = true;
-            _fullBtn.Text = "退出全屏";
+            _fullBtn.LabelText = "还原";
         }
         else
         {
-            _topPanel.Visible = true;
-            _statusBar.Visible = true;
+            _header.Visible = true;
+            _dockWrap.Visible = true;
+            _footer.Visible = true;
+            _body.Padding = _prevBodyPadding;
+            _videoFrame.CornerRadius = _prevFrameRadius;
+            _videoFrame.BorderWidth = _prevFrameBorder;
+
             FormBorderStyle = _prevBorder;
             WindowState = FormWindowState.Normal;
             Bounds = _prevBounds;
             if (_prevState == FormWindowState.Maximized) WindowState = FormWindowState.Maximized;
             _fullscreen = false;
-            _fullBtn.Text = "全屏";
+            _fullBtn.LabelText = "全屏";
         }
         Activate();
         FocusVideo();
         _video?.PollEvents();
+        _video?.NotifyViewportChanged();
     }
 
     // ------------------------------------------------------------------
@@ -617,7 +820,7 @@ public sealed class MainForm : Form
             ToggleFullscreen();
             return;
         }
-        if (_addrBox.Focused) return;
+        if (_addrField.Input.Focused) return;
         var conn = _connection;
         if (conn == null) return;
 
@@ -641,7 +844,7 @@ public sealed class MainForm : Form
     private void OnFormKeyPress(object? sender, KeyPressEventArgs e)
     {
         if (_video != null && _video.RecentlyHandledKey) return;
-        if (_addrBox.Focused) return;
+        if (_addrField.Input.Focused) return;
         var conn = _connection;
         if (conn == null) return;
         char ch = e.KeyChar;
@@ -653,7 +856,7 @@ public sealed class MainForm : Form
     }
 
     // ------------------------------------------------------------------
-    // Status bar / toast
+    // Status / footer / overlay
     // ------------------------------------------------------------------
 
     private void ShowToastOnUi(string msg)
@@ -670,7 +873,54 @@ public sealed class MainForm : Form
 
         var conn = _connection;
         var video = _video;
+        bool liveVideo = video != null && video.HasVideo && conn != null;
         bool toast = _toastText.Length > 0;
+
+        // Overlay visibility / message
+        if (liveVideo)
+        {
+            if (_overlay.Visible) _overlay.Visible = false;
+        }
+        else
+        {
+            if (!_overlay.Visible)
+            {
+                _overlay.Visible = true;
+                _overlay.BringToFront();
+            }
+            if (conn == null)
+            {
+                if (_stateText == "地址格式不对")
+                    _overlay.SetMessage("地址格式不对", "请输入「手机 IP:8080」\n只填 IP 时默认使用 8080 端口");
+                else
+                    _overlay.SetMessage("等待连接", "输入手机地址并点击连接\n手机与电脑保持在同一局域网即可开始投屏");
+            }
+            else if (conn.Connected)
+            {
+                _overlay.SetMessage("正在准备画面…", "已连接到手机，等待视频流编码参数与首帧");
+            }
+            else
+            {
+                _overlay.SetMessage("正在连接手机…", _stateText);
+            }
+        }
+
+        // Header status pill
+        if (conn == null)
+        {
+            _statusPill.SetState(_stateText.StartsWith("正在连接", StringComparison.Ordinal) ? "连接中" : "未连接",
+                _stateText.StartsWith("正在连接", StringComparison.Ordinal) ? StatusPillKind.Busy : StatusPillKind.Idle);
+        }
+        else if (liveVideo)
+        {
+            _statusPill.SetState("已连接", StatusPillKind.Online);
+        }
+        else
+        {
+            _statusPill.SetState(conn.Connected ? "接收画面" : "连接中", StatusPillKind.Busy);
+        }
+
+        // Footer left status
         string left = toast ? "⚠ " + _toastText : _stateText;
         if (!toast && conn != null && conn.Connected)
         {
@@ -678,12 +928,13 @@ public sealed class MainForm : Form
             if (cm.Length > 0 && cm != "scrcpy" && cm != "shizuku")
                 left += " · 手机不是增强模式，触控不可用";
         }
-        if (_statusLeft.Text != left) _statusLeft.Text = left;
-        Color leftColor = toast ? Color.FromArgb(251, 191, 36)
-            : (conn != null && conn.Connected ? Color.FromArgb(134, 239, 172) : Color.FromArgb(203, 213, 225));
-        if (_statusLeft.ForeColor != leftColor) _statusLeft.ForeColor = leftColor;
+        _footer.LeftText = left;
+        _footer.LeftColor = toast ? Theme.Warn
+            : (conn != null && conn.Connected ? Color.FromArgb(134, 239, 172) : Theme.Sub);
 
-        if (video != null && video.HasVideo && conn != null)
+        // Footer right stats
+        string stats = "";
+        if (liveVideo && video != null && conn != null)
         {
             double elapsedMs = (now - _lastStatsTicks) * 1000.0 / Stopwatch.Frequency;
             long presented = video.PresentedFrames;
@@ -696,21 +947,16 @@ public sealed class MainForm : Form
             }
             string codec = conn.Codec == "hevc" ? "H.265" : conn.Codec == "av1" ? "AV1" : "H.264";
             long rtt = conn.RttMs;
-            string stats = codec + " " + video.VideoWidth + "×" + video.VideoHeight +
+            stats = codec + " " + video.VideoWidth + "×" + video.VideoHeight +
                 " · " + _lastFps.ToString(CultureInfo.InvariantCulture) + " FPS" +
-                " · 解码 " + video.DecodeAvgMs.ToString("0.0", CultureInfo.InvariantCulture) + " ms" +
-                " · 收→显 " + video.RecvToPresentAvgMs.ToString("0.0", CultureInfo.InvariantCulture) + " ms";
-            if (rtt >= 0) stats += " · RTT " + rtt.ToString(CultureInfo.InvariantCulture) + " ms";
-            long lost = video.OverwrittenFrames + conn!.DroppedFrames;
+                " · 解码 " + video.DecodeAvgMs.ToString("0.0", CultureInfo.InvariantCulture) + "ms" +
+                " · 收→显 " + video.RecvToPresentAvgMs.ToString("0.0", CultureInfo.InvariantCulture) + "ms";
+            if (rtt >= 0) stats += " · RTT " + rtt.ToString(CultureInfo.InvariantCulture) + "ms";
+            long lost = video.OverwrittenFrames + conn.DroppedFrames;
             if (lost > 0) stats += " · 丢 " + lost.ToString(CultureInfo.InvariantCulture);
-            if (_fullscreen) stats = ""; // bars are hidden in fullscreen
-            if (_statusRight.Text != stats) _statusRight.Text = stats;
+            if (toast || _fullscreen) stats = "";
         }
-        else
-        {
-            var sr = _statusRight;
-            if (sr != null && !string.IsNullOrEmpty(sr.Text)) sr.Text = "";
-        }
+        _footer.RightText = stats;
     }
 
     // ------------------------------------------------------------------
@@ -733,8 +979,8 @@ public sealed class MainForm : Form
                 var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(_settingsPath));
                 if (s != null)
                 {
-                    _addrBox.Text = s.Address ?? "";
-                    if (s.Codec >= 0 && s.Codec < _codecBox.Items.Count) _codecBox.SelectedIndex = s.Codec;
+                    _addrField.Input.Text = s.Address ?? "";
+                    if (s.Codec >= 0 && s.Codec <= 2) _codecIndex = s.Codec;
                 }
             }
         }
@@ -744,10 +990,11 @@ public sealed class MainForm : Form
 
     private void SaveSettings()
     {
+        if (_loadingSettings) return;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath)!);
-            var s = new Settings { Address = _addrBox.Text.Trim(), Codec = _codecBox.SelectedIndex };
+            var s = new Settings { Address = _addrField.Input.Text.Trim(), Codec = _codecIndex };
             File.WriteAllText(_settingsPath, JsonSerializer.Serialize(s));
         }
         catch { }
@@ -765,48 +1012,5 @@ public sealed class MainForm : Form
             File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff ") + msg + Environment.NewLine);
         }
         catch { }
-    }
-
-    // DWM dark title bar on Windows 10 1809+ / Windows 11.
-    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
-
-    private void TryEnableDarkTitleBar()
-    {
-        try
-        {
-            int dark = 1;
-            // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+), 19 = older builds.
-            if (DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int)) != 0)
-                DwmSetWindowAttribute(Handle, 19, ref dark, sizeof(int));
-        }
-        catch { }
-    }
-
-    private sealed class NoFocusButton : Button
-    {
-        public NoFocusButton()
-        {
-            SetStyle(ControlStyles.Selectable, false);
-            SetStyle(ControlStyles.UserMouse, true);
-        }
-    }
-
-    private sealed class DarkStatusRenderer : ToolStripProfessionalRenderer
-    {
-        public DarkStatusRenderer() : base(new DarkColors()) { RoundedEdges = false; }
-        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
-        {
-            using var b = new SolidBrush(Color.FromArgb(11, 18, 32));
-            e.Graphics.FillRectangle(b, e.AffectedBounds);
-        }
-        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { }
-    }
-
-    private sealed class DarkColors : ProfessionalColorTable
-    {
-        public override Color StatusStripGradientBegin => Color.FromArgb(11, 18, 32);
-        public override Color StatusStripGradientEnd => Color.FromArgb(11, 18, 32);
-        public override Color ToolStripBorder => Color.FromArgb(11, 18, 32);
     }
 }

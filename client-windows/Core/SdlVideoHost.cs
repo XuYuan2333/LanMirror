@@ -13,8 +13,7 @@ namespace LanMirrorClient.Core;
 /// </summary>
 public sealed unsafe class SdlVideoHost : IDisposable
 {
-    private readonly Control _ui;
-    private readonly Panel _panel;
+    private readonly VideoPanel _panel;
     private readonly FramePool _pool;
     private readonly object _frameLock = new();
     private YuvFrame? _latest;
@@ -27,6 +26,7 @@ public sealed unsafe class SdlVideoHost : IDisposable
     private int _texW, _texH;
     private int _videoW, _videoH;
     private Sdl2.SDL_Rect _dst; // video destination rect in physical panel pixels
+    private bool _rectDirty = true;
     private bool _initialized;
     private bool _disposed;
 
@@ -67,11 +67,11 @@ public sealed unsafe class SdlVideoHost : IDisposable
     public Action? OnToggleFullscreen;
     public Action? OnPaste;
 
-    public SdlVideoHost(Control ui, Panel panel, FramePool pool)
+    public SdlVideoHost(VideoPanel panel, FramePool pool)
     {
-        _ui = ui;
         _panel = panel;
         _pool = pool;
+        _panel.PresentRequested += PresentPending;
     }
 
     public void Initialize()
@@ -87,8 +87,18 @@ public sealed unsafe class SdlVideoHost : IDisposable
         {
             throw new InvalidOperationException("SDL_CreateWindowFrom 失败: " + SdlError());
         }
+        // Prefer Direct3D 11 (Windows default accelerated backend, supports
+        // the DXGI flip path), linear scaling for crisp phone text, and no
+        // vsync blocking. Fall back to SDL's automatic renderer choice.
+        Sdl2.SDL_SetHint("SDL_RENDER_VSYNC", "0");
         Sdl2.SDL_SetHint("SDL_RENDER_SCALE_QUALITY", "1");
+        Sdl2.SDL_SetHint("SDL_RENDER_DRIVER", "direct3d11");
         _renderer = Sdl2.SDL_CreateRenderer(_window, -1, Sdl2.SDL_RENDERER_ACCELERATED);
+        if (_renderer == IntPtr.Zero)
+        {
+            Sdl2.SDL_SetHint("SDL_RENDER_DRIVER", "");
+            _renderer = Sdl2.SDL_CreateRenderer(_window, -1, Sdl2.SDL_RENDERER_ACCELERATED);
+        }
         if (_renderer == IntPtr.Zero)
         {
             _renderer = Sdl2.SDL_CreateRenderer(_window, -1, 0);
@@ -103,6 +113,7 @@ public sealed unsafe class SdlVideoHost : IDisposable
         Sdl2.SDL_RenderPresent(_renderer);
         Sdl2.SDL_StartTextInput();
 
+        _rectDirty = true;
         _pollTimer = new System.Windows.Forms.Timer { Interval = 8 };
         _pollTimer.Tick += (_, _) => PollEvents();
         _pollTimer.Start();
@@ -142,13 +153,20 @@ public sealed unsafe class SdlVideoHost : IDisposable
         }
         if (oldSlot >= 0) _pool.Return(oldSlot);
         if (!schedule) return;
-        try
+        if (!_panel.RequestPresent())
         {
-            _ui.BeginInvoke(PresentPending);
-        }
-        catch
-        {
-            // Form is closing.
+            // Window handle is gone (closing) or message queue unavailable.
+            bool retry = false;
+            lock (_frameLock)
+            {
+                if (_latest == frame)
+                {
+                    _latest = null;
+                    retry = true;
+                }
+                _presentScheduled = false;
+            }
+            if (retry) _pool.Return(frame.Slot);
         }
     }
 
@@ -166,8 +184,38 @@ public sealed unsafe class SdlVideoHost : IDisposable
         if (slot >= 0) _pool.Return(slot);
     }
 
-    private void PresentPending()
+    /// <summary>
+    /// Drop the last texture when a session ends so a new connection shows the
+    /// overlay instead of a stale frozen frame. Must be called on the UI thread.
+    /// </summary>
+    public void ClearVideo()
     {
+        ClearPending();
+        if (_texture != IntPtr.Zero)
+        {
+            try { Sdl2.SDL_DestroyTexture(_texture); } catch { }
+            _texture = IntPtr.Zero;
+        }
+        _texW = 0; _texH = 0;
+        _videoW = 0; _videoH = 0;
+        _rectDirty = true;
+        _presentedFrames = 0;
+        Interlocked.Exchange(ref _overwritten, 0);
+        _presentMs = 0; _recvToPresentMs = 0; _decodeAvgMs = 0; _recvAvgMs = 0;
+        if (_initialized && !_disposed && _renderer != IntPtr.Zero)
+        {
+            try
+            {
+                Sdl2.SDL_RenderClear(_renderer);
+                Sdl2.SDL_RenderPresent(_renderer);
+            }
+            catch { }
+        }
+    }
+
+    public void PresentPending()
+    {
+        if (!_initialized || _disposed) return;
         YuvFrame? frame;
         lock (_frameLock)
         {
@@ -194,10 +242,7 @@ public sealed unsafe class SdlVideoHost : IDisposable
                     again = true;
                 }
             }
-            if (again)
-            {
-                try { _ui.BeginInvoke(PresentPending); } catch { }
-            }
+            if (again) _panel.RequestPresent();
         }
     }
 
@@ -230,7 +275,7 @@ public sealed unsafe class SdlVideoHost : IDisposable
         IntPtr uPlane = IntPtr.Add(ptr, (int)ySize);
         IntPtr vPlane = IntPtr.Add(uPlane, (int)cSize);
 
-        UpdateDstRect();
+        if (_rectDirty || sizeChanged) UpdateDstRect();
         long t0 = Stopwatch.GetTimestamp();
         Sdl2.SDL_UpdateYUVTexture(_texture, IntPtr.Zero, yPlane, newW, uPlane, newW / 2, vPlane, newW / 2);
         Sdl2.SDL_RenderClear(_renderer);
@@ -264,6 +309,24 @@ public sealed unsafe class SdlVideoHost : IDisposable
             ch = rc.Bottom - rc.Top;
         }
         _dst = FitRect(cw, ch, _videoW, _videoH);
+        _rectDirty = false;
+    }
+
+    /// <summary>
+    /// Recompute the letterboxed destination and repaint the last decoded
+    /// texture without waiting for a new frame. Called from panel resize /
+    /// DPI changes and fullscreen transitions.
+    /// </summary>
+    public void NotifyViewportChanged()
+    {
+        if (!_initialized || _disposed) return;
+        _rectDirty = true;
+        if (_texture == IntPtr.Zero || _videoW <= 0 || _videoH <= 0) return;
+        UpdateDstRect();
+        Sdl2.SDL_RenderClear(_renderer);
+        var dst = _dst;
+        Sdl2.SDL_RenderCopy(_renderer, _texture, IntPtr.Zero, ref dst);
+        Sdl2.SDL_RenderPresent(_renderer);
     }
 
     private static Sdl2.SDL_Rect FitRect(int cw, int ch, int vw, int vh)
@@ -286,8 +349,6 @@ public sealed unsafe class SdlVideoHost : IDisposable
         _polling = true;
         try
         {
-            // Keep the cached destination rect in sync with the current window size.
-            if (_videoW > 0 && _videoH > 0) UpdateDstRect();
             byte* ev = stackalloc byte[56];
             while (Sdl2.SDL_PollEventPtr((IntPtr)ev) != 0)
             {
@@ -499,6 +560,7 @@ public sealed unsafe class SdlVideoHost : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { _panel.PresentRequested -= PresentPending; } catch { }
         try { _pollTimer?.Stop(); _pollTimer?.Dispose(); } catch { }
         ClearPending();
         try { Sdl2.SDL_CaptureMouse(0); Sdl2.SDL_StopTextInput(); } catch { }

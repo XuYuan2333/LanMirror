@@ -38,10 +38,12 @@ public sealed class PhoneConnection : IDisposable
 
     private readonly object _ctrlLock = new();
     private readonly Queue<string> _urgent = new();
+    private readonly SemaphoreSlim _ctrlSignal = new(0, 1);
     private string? _pendingMove;
     private long _apiSeq;
 
-    private volatile ClientWebSocket? _ws;
+    private volatile RawWebSocket? _link;
+    private volatile WebSocket? _ws;
     private Task? _sessionTask;
 
     private byte[] _csd = Array.Empty<byte>();
@@ -110,16 +112,14 @@ public sealed class PhoneConnection : IDisposable
         while (!outer.IsCancellationRequested)
         {
             using var connCts = CancellationTokenSource.CreateLinkedTokenSource(outer);
-            ClientWebSocket? ws = null;
+            RawWebSocket? link = null;
+            WebSocket? ws = null;
             Task? controlTask = null;
             Task? watchdogTask = null;
             Task? pingTask = null;
             try
             {
                 ReportStatus(failures == 0 ? "正在连接…" : "正在重连…");
-                ws = new ClientWebSocket();
-                ws.Options.KeepAliveInterval = TimeSpan.Zero; // no WS keepalive timer jitter
-                _ws = ws;
                 lock (_ctrlLock) { _urgent.Clear(); _pendingMove = null; }
                 _csd = Array.Empty<byte>();
                 _needKey = true;
@@ -130,12 +130,17 @@ public sealed class PhoneConnection : IDisposable
                 _reportedW = 0;
                 _reportedH = 0;
 
-                var uri = new Uri($"ws://{_host}:{_port}/ws/{_codec}?ll=1");
                 using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(connCts.Token))
                 {
                     connectTimeout.CancelAfter(6000);
-                    await ws.ConnectAsync(uri, connectTimeout.Token).ConfigureAwait(false);
+                    // Raw TCP socket with TCP_NODELAY: touch packets leave the
+                    // host immediately instead of waiting for delayed ACKs.
+                    link = await RawWebSocket.ConnectAsync(_host, _port, "/ws/" + _codec + "?ll=1",
+                        connectTimeout.Token).ConfigureAwait(false);
                 }
+                ws = link.Socket;
+                _link = link;
+                _ws = ws;
                 Connected = true;
                 failures = 0;
                 RequestKeyframe(true);
@@ -167,8 +172,12 @@ public sealed class PhoneConnection : IDisposable
             {
                 Connected = false;
                 if (_ws == ws) _ws = null;
+                if (_link == link) _link = null;
                 try { connCts.Cancel(); } catch { }
+                lock (_ctrlLock) { _urgent.Clear(); _pendingMove = null; }
+                try { link?.Abort(); } catch { }
                 try { if (ws != null) { ws.Abort(); } } catch { }
+                try { link?.Dispose(); } catch { }
                 try { ws?.Dispose(); } catch { }
                 try { if (controlTask != null) await Task.WhenAny(controlTask, Task.Delay(300)).ConfigureAwait(false); } catch { }
                 // Return the decoder to a clean state for the next connection.
@@ -188,35 +197,38 @@ public sealed class PhoneConnection : IDisposable
         }
     }
 
-    private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct)
+    private async Task ReceiveLoopAsync(WebSocket ws, CancellationToken ct)
     {
         byte[] buf = new byte[4 * 1024 * 1024];
         MemoryStream? spill = null;
         while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
         {
-            WebSocketReceiveResult r;
             int count = 0;
+            WebSocketMessageType messageType = WebSocketMessageType.Binary;
             spill?.SetLength(0);
             try
             {
                 while (true)
                 {
-                    if (spill != null)
+                    ValueWebSocketReceiveResult r;
+                    if (spill == null)
                     {
-                        r = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
-                        spill.Write(buf, 0, r.Count);
-                        count = (int)spill.Length;
+                        r = await ws.ReceiveAsync(new Memory<byte>(buf, count, buf.Length - count), ct).ConfigureAwait(false);
+                        count += r.Count;
+                        messageType = r.MessageType;
+                        if (r.EndOfMessage) break;
+                        if (count >= buf.Length)
+                        {
+                            spill = new MemoryStream(8 * 1024 * 1024);
+                            spill.Write(buf, 0, count);
+                        }
                     }
                     else
                     {
-                        r = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
-                        count = r.Count;
-                    }
-                    if (r.EndOfMessage) break;
-                    if (spill == null)
-                    {
-                        spill = new MemoryStream(8 * 1024 * 1024);
-                        spill.Write(buf, 0, count);
+                        r = await ws.ReceiveAsync(new Memory<byte>(buf), ct).ConfigureAwait(false);
+                        messageType = r.MessageType;
+                        spill.Write(buf, 0, r.Count);
+                        if (r.EndOfMessage) break;
                     }
                 }
             }
@@ -225,20 +237,22 @@ public sealed class PhoneConnection : IDisposable
             catch (ObjectDisposedException) { break; }
             catch (IOException) { break; }
 
-            if (r.MessageType == WebSocketMessageType.Close)
+            if (messageType == WebSocketMessageType.Close)
             {
                 break;
             }
-            byte[]? data = spill != null ? spill.GetBuffer() : buf;
-            if (r.MessageType == WebSocketMessageType.Text)
+            byte[] data = spill != null ? spill.GetBuffer() : buf;
+            int dataCount = spill != null ? (int)spill.Length : count;
+            if (dataCount <= 0) continue;
+            if (messageType == WebSocketMessageType.Text)
             {
-                string text = Encoding.UTF8.GetString(data, 0, count);
+                string text = Encoding.UTF8.GetString(data, 0, dataCount);
                 HandleText(text);
                 continue;
             }
-            if (r.MessageType == WebSocketMessageType.Binary)
+            if (messageType == WebSocketMessageType.Binary)
             {
-                HandleBinary(data, count);
+                HandleBinary(data, dataCount);
             }
         }
     }
@@ -393,7 +407,7 @@ public sealed class PhoneConnection : IDisposable
         try { return Convert.FromBase64String(s); } catch { return Array.Empty<byte>(); }
     }
 
-    private async Task WatchdogAsync(ClientWebSocket ws, CancellationToken ct)
+    private async Task WatchdogAsync(WebSocket ws, CancellationToken ct)
     {
         try
         {
@@ -419,12 +433,11 @@ public sealed class PhoneConnection : IDisposable
         catch { }
     }
 
-    private async Task ControlLoopAsync(ClientWebSocket ws, CancellationToken ct)
+    private async Task ControlLoopAsync(WebSocket ws, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
         {
             string? msg = null;
-            bool isMove = false;
             lock (_ctrlLock)
             {
                 if (_urgent.Count > 0)
@@ -435,24 +448,21 @@ public sealed class PhoneConnection : IDisposable
                 {
                     msg = _pendingMove;
                     _pendingMove = null;
-                    isMove = true;
                 }
             }
             if (msg == null)
             {
-                try { await Task.Delay(3, ct).ConfigureAwait(false); } catch { break; }
+                try { await _ctrlSignal.WaitAsync(ct).ConfigureAwait(false); } catch { break; }
                 continue;
             }
+            byte[] buf = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(msg.Length));
             try
             {
-                byte[] bytes = Utf8.GetBytes(msg);
-                await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                int n = Utf8.GetBytes(msg, 0, msg.Length, buf, 0);
+                await ws.SendAsync(new ReadOnlyMemory<byte>(buf, 0, n), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
             }
             catch { break; }
-            if (isMove)
-            {
-                try { await Task.Delay(2, ct).ConfigureAwait(false); } catch { break; }
-            }
+            finally { ArrayPool<byte>.Shared.Return(buf); }
         }
     }
 
@@ -492,6 +502,11 @@ public sealed class PhoneConnection : IDisposable
     // Control API (thread-safe enqueue; one sender coroutine preserves order)
     // ------------------------------------------------------------------
 
+    private void SignalControl()
+    {
+        try { _ctrlSignal.Release(); } catch (SemaphoreFullException) { }
+    }
+
     private void EnqueueUrgent(string json, bool clearPendingMove = false)
     {
         lock (_ctrlLock)
@@ -499,6 +514,7 @@ public sealed class PhoneConnection : IDisposable
             if (clearPendingMove) _pendingMove = null;
             _urgent.Enqueue(json);
         }
+        SignalControl();
     }
 
     public void RequestKeyframe(bool force)
@@ -526,6 +542,7 @@ public sealed class PhoneConnection : IDisposable
         {
             string msg = ApiJson("/api/touch", body);
             lock (_ctrlLock) { _pendingMove = msg; }
+            SignalControl();
         }
         else
         {
@@ -580,8 +597,8 @@ public sealed class PhoneConnection : IDisposable
         if (_disposed) return;
         _disposed = true;
         try { _cts.Cancel(); } catch { }
+        try { _link?.Abort(); } catch { }
         try { _ws?.Abort(); } catch { }
-        try { _ws?.Dispose(); } catch { }
         var task = _sessionTask;
         if (task != null)
         {

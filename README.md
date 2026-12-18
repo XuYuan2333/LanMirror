@@ -1,6 +1,8 @@
 # 局域网投屏（LanMirror）v4.9.0 · 真我 GT6 / ColorOS
 
-**不再依赖 Shizuku。** 手机只装本 APK，电脑只用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
+**不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
+
+> **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
 - 安装包：`dist/LanMirror-v4.9.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
@@ -12,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.9.0`（Android APK、Windows 轻客户端 zip、源码包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.9.0`（Android APK、Windows 客户端 v1.1.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -28,10 +30,10 @@
 # 本地 gitignored 的 signing/.keystore-pass；也可通过 LANMIRROR_KEYSTORE_PASS 环境变量指定。
 ./build-apk.sh
 
-# Windows 轻客户端（需要 .NET 8 SDK，详见 client-windows/README.md）
+# Windows 客户端（需要 .NET 8 SDK，详见 client-windows/README.md）
 # client-windows/native-win64/ 的 SDL2/FFmpeg DLL 不入库；从 Releases 的
-# LanMirrorClient-v1.0.0-win64.zip 中解压 DLL 到该目录后再运行：
-./build-client.sh 1.0.0
+# LanMirrorClient-v1.1.0-win64.zip 中解压 DLL 到该目录后再运行：
+./build-client.sh 1.1.0
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
@@ -324,13 +326,17 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 - Conscrypt 2.6.1 native 库（Apache-2.0）、BouncyCastle 1.84（MIT 风格 Bouncy Castle License）
 - 构建：`./build-apk.sh`（无 Gradle，JDK 17 + Android SDK build-tools 34.0.0）
 
-## Windows 轻客户端（实验版，可选）
+## Windows 客户端（v1.1.0，强烈推荐）
 
-浏览器入口不变；另提供原生 Windows x64 客户端用于对比延迟和流畅度：`dist/LanMirrorClient-v1.0.0-win64.zip`（自包含，无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，填写手机页面显示的地址（如 `192.168.1.23:8080`）连接；手机端继续使用现有 v4.4.0 APK，无需重装。
+> **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-- 技术栈：C# .NET 8 WinForms + SDL2 2.32.10（D3D 呈现、关闭 vsync）+ FFmpeg 8.1（H.264/HEVC 软解，低延迟单线程）+ FFmpeg.AutoGen
-- 支持：点击/连续拖动（含鼠标滑出画框）、滚轮滑动、右键返回/中键主页、基础键盘与 Ctrl+V、文字输入框、熄屏/亮屏、全屏（F11）、横竖屏自动适配窗口比例
-- 状态栏：分辨率/FPS、解码耗时、收到包到 SDL 上屏耗时、/api/ping RTT、丢帧计数
-- 首版仅视频与操控，不含音频、UHID 键盘、AV1；兼容模式可看画面但连续触控仅增强模式可用
-- 重新打包：`./build-client.sh 1.0.0`（需要 .NET 8 SDK；输出 `build/win-client/publish` 与 `dist/LanMirrorClient-v1.0.0-win64.zip`）
-- 客户端说明：`client-windows/README.md`；用户说明随压缩包附带 `使用说明.txt`
+发布包：`dist/LanMirrorClient-v1.1.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端继续使用现有 v4.9.0 APK，无需重装。
+
+- 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 文字 / 全屏）；内置品牌应用图标
+- 低延迟链路：`TCP_NODELAY` 自建轻量 WebSocket；操控事件驱动发送（按下/抬起优先、move 最新值合并、发送缓冲池化）；收包零拷贝 Memory 重载；自定义 `WM_APP` 消息替代每帧 `BeginInvoke`；SDL2 优先 D3D11 并关闭 vsync，只呈现最新帧
+- 细节稳定性：窗口缩放/全屏切换立即重绘最后纹理；断线重连清空旧画面与统计；DWM 深色标题栏 / Win11 圆角；横竖屏自动适配窗口比例；鼠标滑出画框持续拖动
+- 操作：左键触控、右键返回、中键主页、滚轮滑动、基础键盘与 Ctrl+V、文字输入框、熄屏/亮屏、F11 全屏；状态栏显示分辨率/FPS、解码耗时、收→显耗时、RTT、丢帧
+- 技术栈：C# .NET 8 WinForms + SDL2 2.32.10 + FFmpeg 8.1（H.264/HEVC 低延迟单线程软解）+ FFmpeg.AutoGen
+- 限制：无音频、无 UHID 键盘、无 AV1；兼容模式仅可看画面，连续触控需手机增强模式
+- 重新打包：`./build-client.sh 1.1.0`（需要 .NET 8 SDK；输出 `build/win-client/publish` 与 `dist/LanMirrorClient-v1.1.0-win64.zip`）
+- 客户端说明：`client-windows/README.md`；随包附带 `使用说明.txt`

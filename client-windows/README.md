@@ -1,31 +1,51 @@
-# LanMirror Windows 轻客户端（v1.0.0 实验版）
+# LanMirror Windows 客户端（v1.1.0）
 
-目标：在保留浏览器零安装入口的前提下，验证原生客户端相对浏览器能降低多少本机处理延迟。复用手机端 v4.4.0 的现有 HTTP/WebSocket 协议，不改手机端。
+浏览器的零安装入口继续保留；**Windows 原生客户端延迟与稳定度更高，电脑上建议优先使用客户端**。
+手机端协议不变，客户端连接手机页面显示的地址即可。
+
+## 界面
+
+- 深色极简主题：顶部品牌 + 状态胶囊 + 地址输入 + 编码选择 + 连接按钮
+- 中部圆角投屏画框：未连接显示引导覆盖层，连接后自动贴合横竖屏
+- 底部 6 键图标 Dock：返回 / 主页 / 任务 / 熄屏 / 文字 / 全屏
+- 底部状态栏：连接状态、分辨率/FPS、解码耗时、收→显耗时、RTT、丢帧
+- 内置应用图标与品牌标记；支持 F11 全屏、自动记忆地址与编码
 
 ## 结构
 
-- `MainForm.cs`：WinForms 深色窗口、连接/编码选择、顶部快捷按钮、状态栏（FPS/解码/收→显/RTT/丢帧）、记住地址、全屏、窗口按视频方向自动适配
-- `Core/PhoneConnection.cs`：`ClientWebSocket` 连接 `/ws/{avc|hevc}?ll=1`；解析 config/Annex-B 帧（9 字节头）；控制 API 走单队列串行发送，move 合并；`/api/status` + `/api/ping` 每 2 秒监测；断线退避重连
-- `Core/VideoDecoder.cs`：FFmpeg.AutoGen 封装，`AV_CODEC_FLAG_LOW_DELAY`、`thread_count=1`，YUV420P 直接按行拷贝，其他格式 swscale 兜底
-- `Core/SdlVideoHost.cs`：SDL2 嵌入 WinForms 面板，`SDL_UpdateYUVTexture` + `SDL_RenderPresent`（关闭 vsync）；鼠标捕获、滚轮、键盘/文本输入事件解析
+- `MainForm.cs`：WinForms 深色窗口、连接/重连、编码菜单、DWM 深色标题栏/圆角、横竖屏自动适配窗口
+- `Core/RawWebSocket.cs`：轻量 RFC 6455 客户端（`TCP_NODELAY`、关闭 keepalive、手工 HTTP Upgrade，逐字节读完 101 响应头避免吞首帧）
+- `Core/PhoneConnection.cs`：`/ws/{avc|hevc}?ll=1` 收流；`SemaphoreSlim` 事件驱动控制通道、紧急队列优先、move 合并、`ArrayPool<byte>` 池化、`ValueWebSocketReceiveResult` 收包；`/api/status` + `/api/ping` 监测；断线退避重连
+- `Core/VideoDecoder.cs`：FFmpeg.AutoGen 封装，`AV_CODEC_FLAG_LOW_DELAY`、`thread_count=1`，YUV420P 直接按行拷贝
 - `Core/Frames.cs`：4 槽非托管帧池
+- `Core/VideoPanel.cs`：SDK 宿主面板，抑制 GDI 擦除，用自定义 `WM_APP` 消息唤醒呈现
+- `Core/SdlVideoHost.cs`：SDL2 嵌入 WinForms，优先 `direct3d11`、关闭 vsync、`SDL_UpdateYUVTexture` + `SDL_RenderPresent`；仅保留最新帧；滑出画框持续捕获鼠标；键盘/文字/滚轮
+- `UI/Theme.cs`、`UI/Controls.cs`：主题与全部自绘控件（圆角面板、圆角按钮、地址框、状态胶囊、图标 Dock、覆盖层、深色菜单）
 - `Native/Sdl2.cs`：SDL2 / user32 P/Invoke
-- `packaging/使用说明.txt`：随发布压缩包分发的用户说明
-- `native-win64/`：SDL2 2.32.10 与 FFmpeg 8.1 LGPL shared DLL（大文件不入库；从 Releases 的 `LanMirrorClient-v1.0.0-win64.zip` 里把 `SDL2.dll`、`avcodec-62.dll`、`avutil-60.dll`、`swscale-9.dll`、`swresample-6.dll` 解压到此目录即可）
+- `app.ico`：应用图标（品牌薄荷绿投屏标记）
+- `packaging/使用说明.txt`：随发布包分发的用户说明
+- `native-win64/`：SDL2 2.32.10 与 FFmpeg 8.1 LGPL shared DLL（大文件不入库，从 Releases 里下载客户端 zip 解压可得）
+
+## 相对 v1.0.0 的低延迟改动
+
+- WebSocket 强制 `TCP_NODELAY`，避免触控小包等待 Nagle 合并
+- 控制通道从轮询改为信号量事件唤醒；触控移动只保留最新值，按下/抬起/按键优先发送
+- 收包路径改用 `Memory<byte>` 重载并减少临时分配；发送缓冲用 `ArrayPool` 复用
+- 帧呈现从每帧 `BeginInvoke` 改为 `PostMessage(WM_APP)`，直接唤醒 UI 线程复用最新帧
+- SDL 渲染优先 D3D11 加速并显式关闭 vsync；窗口尺寸变化/全屏切换立即重绘最后纹理
+- 断线重连清空旧纹理与统计，避免显示冻结旧画面
 
 ## 构建
 
 ```bash
-# 需要 .NET 8 SDK；本机环境已装在 /home/user/.dotnet
+# 需要 .NET 8 SDK；本机环境在 /home/user/.dotnet
 PATH=/home/user/.dotnet:$PATH DOTNET_CLI_HOME=/home/user/.dotnet_home \
-  dotnet publish client-windows/LanMirrorClient.csproj -c Release -r win-x64 --self-contained true -o build/win-client/publish
-# 或直接打包：
-./build-client.sh 1.0.0
+  ./build-client.sh 1.1.0
 ```
+输出：`build/win-client/publish` 与 `dist/LanMirrorClient-v1.1.0-win64.zip`。
 
 ## 已知限制
 
-- 未在真实 Windows 上运行验证（构建环境为 Linux）；SDL 嵌入、键盘焦点、鼠标捕获、全屏 DPI 依赖真机验收
+- 构建环境为 Linux，WinForms/SDL 真机交互（高 DPI、输入法、全屏）需 Windows 10/11 实机验收
 - 无音频、无 UHID 键盘、无 AV1；兼容模式仅能看画面，触控需增强模式
-- 发布体积约 99MB（自包含 .NET 8 约 60MB + FFmpeg DLL 约 46MB）；后续如需瘦身可裁剪 FFmpeg 解码器或改框架依赖发布
-- 首次连接可能因手机端启动 scrcpy 管线等待 2–5 秒；9 秒无 config/首帧会断线重连
+- 自包含 .NET 8 + FFmpeg DLL，解压体积约 100MB+
