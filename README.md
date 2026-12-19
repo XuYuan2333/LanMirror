@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.13.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.14.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.13.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.14.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.13.0（versionCode 45，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.14.0（versionCode 46，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.13.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.14.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,27 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.14.0：网页端画幅横竖屏切换优化（不卡顿、不失效）
+
+### 1. 问题根因（无头 Chromium 逐项计数复现）
+- 旧 `fitCanvasToDisplay` 为了测量显示尺寸，先把 canvas 的**像素缓冲**改成解码原始尺寸（如 1170×540 / 540×1170）再 `getBoundingClientRect()`，随后再改成显示尺寸；而 `drawPresented` 先算尺寸再切换 `layout-land` 布局类，导致 `ResizeObserver` 又触发一轮完整重算——**一次旋转要做 8 次 canvas 尺寸赋值 = 4 次全量重分配 + 2 次整幅重绘 + 多次强制同步布局**，在主线程上直接卡一下（实测一次点击出现 60ms+ 长任务）。
+- 两套 rAF 状态混用（`presentRaf` 同时当“呈现最新解码帧”和“重绘旧帧”的锁）：旋转瞬间到达的新帧可能被旧帧重绘占用一帧；`redrawLast` 在 `presentRaf` 非零时直接放弃本次重绘，快速连点或手机画面静止时表现为“点了没反应 / 慢半拍”。
+- 兼容（MSE）回退路径旋转后，窗口缩放 / 全屏切换没有重绘入口，画布会停在旧尺寸。
+- `frame.clone()` 失败时没有兜底，保留帧为空会让静止画面下的旋转无从重绘。
+
+### 2. 本次优化
+- **解析式适配，不再用像素缓冲测量**：直接读 `.stage-wrap` 可用区域 + canvas 计算后的 `max-width/max-height`，一次算出 CSS 显示尺寸并只做一次像素缓冲分配。窗口内且小于解码尺寸时不再放大（与旧版视觉一致）。
+- **先定布局再适配**：`drawPresented` 先更新逻辑宽高并同步切换 `layout-land`（工具栏停靠底部），再按最终布局测量适配——消除“先按旧布局画一次、ResizeObserver 再整幅重画一次”的双倍开销。每次旋转从 8 次分配降到 **2 次（一次重分配）**、整幅重绘 2 次降到 **1 次**。
+- **重绘幂等**：ResizeObserver/缩放触发的重绘先比对呈现签名，画布尺寸与内容都没变就跳过 `drawImage`（避免滚动条抖动等无意义整幅重绘）。
+- **统一呈现调度器**：解码新帧优先，`redrawLast` 与帧呈现共用一个 rAF；旋转时若有待呈现帧，下一帧直接用新方向画出最新画面，不再出现“慢半拍/被旧帧顶掉”。
+- **保留帧兜底**：`VideoFrame.clone()` 失败时退回 `new VideoFrame(frame)`。
+- **MSE 兼容路径**：旋转后的画布在窗口缩放 / 全屏切换时也会从 `<video>` 重绘适配。
+
+### 3. 验证（Playwright + 无头 Chromium，1600×900 与 1280×720 两种窗口）
+- 自动/横屏/竖屏切换（竖屏流、横屏流）：显示尺寸、比例、`layout-land`、状态栏尺寸全部正确；每次切换像素缓冲分配 2 次（旧版 8 次），静止画面（暂停推流）下 1 个 rAF 内完成重绘且不空白。
+- 快速连点、全屏进出、全屏内旋转、窗口缩放、静止画面旋转：画面非空、比例正确、无 JS 报错、无重复分配。
+- MSE 兼容路径：旋转、旋转后缩放窗口均能重绘并保持正确尺寸。
 
 ## v4.13.0：网页端声音“卡卡的 + 忽大忽小”根治
 
@@ -395,7 +416,7 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 
 > **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.13.0 APK（后连接客户端也能收到音频编码配置）。
+发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.14.0 APK（后连接客户端也能收到音频编码配置）。
 
 - 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 声音 / 文字 / 全屏）；内置品牌应用图标
 - 电脑端声音：客户端内置 AAC 解码 + SDL 低延迟音频输出，底部“声音/静音”一键切换

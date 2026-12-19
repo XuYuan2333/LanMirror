@@ -2160,6 +2160,7 @@ function markLive() {
     decodedW = 0;
     decodedH = 0;
     canvasDrawKey = '';
+    canvasPaintedKey = '';
     canvasFitKey = '';
     canvasCompositeMode = '';
     hevcNv12Fix = false;
@@ -3067,42 +3068,60 @@ function markLive() {
   // Present the video at the actual on-screen box (CSS px × capped DPR) in a
   // 1:1 backing store. This removes the per-frame compositor downscale of a
   // full 1080×2376 canvas and keeps the low-latency canvas path eligible.
+  var stageWrapEl = null;
+  var canvasPaintedKey = '';
+  // Fit the canvas against the final CSS layout WITHOUT resizing the backing
+  // store to the decoded size for measuring (the old code did width=logicW /
+  // height=logicH -> getBoundingClientRect, then resized again to the display
+  // box: 4 full reallocations + 2 full repaints per orientation switch).
+  // Returns: 0 = cannot fit yet, 1 = fitted and box changed, 2 = unchanged.
   function fitCanvasToDisplay(logicW, logicH) {
-    if (!canvasCtx || !state.live || !stage.classList.contains('has-frame')) return false;
-    if (canvasEl.clientWidth < 2) return false;
+    if (!canvasCtx || !state.live || !stage.classList.contains('has-frame')) return 0;
     var fs = document.body.classList.contains('fs');
     var landCls = document.body.classList.contains('layout-land') ? 1 : 0;
     var dpr = window.devicePixelRatio || 1;
     if (!isFinite(dpr) || dpr < 1) dpr = 1;
     if (dpr > 1.5) dpr = 1.5;
-    var key = logicW + 'x' + logicH + '|' + (fs ? 1 : 0) + '|' + landCls + '|'
-      + window.innerWidth + 'x' + window.innerHeight + '|' + dpr.toFixed(2);
-    if (key === canvasFitKey && canvasEl.width > 1 && canvasEl.height > 1) return true;
-    var cssW = 0, cssH = 0;
+    var vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    var quick = logicW + 'x' + logicH + '|' + (fs ? 1 : 0) + '|' + landCls + '|'
+      + vw + 'x' + vh + '|' + dpr.toFixed(2);
+    if (quick === canvasFitKey && canvasEl.width > 1 && canvasEl.height > 1) return 2;
+    var availW = 0, availH = 0;
     if (fs) {
       var sr = stageEl.getBoundingClientRect();
-      var availW = sr.width, availH = sr.height;
-      if (availW < 2 || availH < 2) return false;
-      var sc = Math.min(availW / logicW, availH / logicH);
-      if (!isFinite(sc) || sc <= 0) return false;
-      cssW = Math.max(2, Math.floor(logicW * sc));
-      cssH = Math.max(2, Math.floor(logicH * sc));
-      canvasEl.style.width = cssW + 'px';
-      canvasEl.style.height = cssH + 'px';
+      availW = sr.width; availH = sr.height;
     } else {
-      // Clear the lock and let CSS max-width/max-height compute the natural
-      // fitted box for the current window, then freeze that CSS size.
-      canvasEl.style.width = '';
-      canvasEl.style.height = '';
-      canvasEl.width = logicW;
-      canvasEl.height = logicH;
-      var r = canvasEl.getBoundingClientRect();
-      if (!r || r.width < 2 || r.height < 2) return false;
-      cssW = r.width;
-      cssH = r.height;
-      canvasEl.style.width = cssW + 'px';
-      canvasEl.style.height = cssH + 'px';
+      if (!stageWrapEl) stageWrapEl = stageEl.parentElement;
+      var wr = stageWrapEl ? stageWrapEl.getBoundingClientRect() : null;
+      if (wr) {
+        availW = wr.width - 14; // .stage padding: 7px on each side
+        availH = wr.height - 14;
+        if (phoneNavEl) {
+          var nr = phoneNavEl.getBoundingClientRect();
+          if (nr.height > 0) availH -= nr.height + 8; // 8px flex gap in .stage-wrap
+        }
+      }
+      // Resolved CSS max-width / max-height (px only; % / none are ignored).
+      var cs = window.getComputedStyle(canvasEl);
+      var mw = cs.maxWidth, mh = cs.maxHeight;
+      if (mw && mw.length > 2 && mw.slice(-2) === 'px') {
+        var pmw = parseFloat(mw);
+        if (isFinite(pmw) && pmw > 1) availW = Math.min(availW, pmw);
+      }
+      if (mh && mh.length > 2 && mh.slice(-2) === 'px') {
+        var pmh = parseFloat(mh);
+        if (isFinite(pmh) && pmh > 1) availH = Math.min(availH, pmh);
+      }
     }
+    if (!(availW >= 4) || !(availH >= 4)) return 0;
+    var sc = Math.min(availW / logicW, availH / logicH);
+    if (!fs && sc > 1) sc = 1; // never upscale beyond the decoded size in the page layout
+    if (!isFinite(sc) || sc <= 0) return 0;
+    var cssW = Math.min(availW, logicW * sc);
+    var cssH = Math.min(availH, logicH * sc);
+    var key = quick + '|' + Math.round(availW) + 'x' + Math.round(availH)
+      + '|' + cssW.toFixed(2) + 'x' + cssH.toFixed(2);
+    if (key === canvasFitKey && canvasEl.width > 1 && canvasEl.height > 1) return 2;
     var bw = Math.max(2, Math.round(cssW * dpr));
     var bh = Math.max(2, Math.round(cssH * dpr));
     // Cap the backing store (~1.3 MP): a full-window landscape box at DPR 1.5
@@ -3114,16 +3133,28 @@ function markLive() {
       bw = Math.max(2, Math.round(bw * k));
       bh = Math.max(2, Math.round(bh * k));
     }
-    canvasEl.width = bw;
-    canvasEl.height = bh;
+    var cssChanged = canvasEl.style.width !== cssW + 'px' || canvasEl.style.height !== cssH + 'px';
+    if (cssChanged) {
+      canvasEl.style.width = cssW + 'px';
+      canvasEl.style.height = cssH + 'px';
+    }
+    var backingChanged = canvasEl.width !== bw || canvasEl.height !== bh;
+    if (backingChanged) {
+      // Assigning width/height reallocates and clears the backing store.
+      canvasEl.width = bw;
+      canvasEl.height = bh;
+    }
     canvasCtx.imageSmoothingEnabled = true;
     canvasCtx.imageSmoothingQuality = 'low';
+    canvasFitKey = key;
+    if (!backingChanged && !cssChanged) return 2;
+    // Backing store was reallocated: context transform/composite state reset.
     canvasCompositeMode = '';
     canvasDrawKey = '';
-    canvasFitKey = key;
-    return true;
+    canvasPaintedKey = '';
+    return 1;
   }
-  function drawPresented(source, sw, sh) {
+  function drawPresented(source, sw, sh, forceDraw) {
     if (!source || sw <= 0 || sh <= 0) return;
     decodedW = sw;
     decodedH = sh;
@@ -3138,8 +3169,21 @@ function markLive() {
       }
     }
     if (!canvasCtx) return;
-    var fitted = fitCanvasToDisplay(w, h);
-    if (!fitted) {
+    // 1) Apply logical size + page layout (layout-land docks the toolbar)
+    //    BEFORE measuring, so the canvas is fitted against the FINAL layout in
+    //    a single pass (the old order fitted against the stale layout once,
+    //    then ResizeObserver triggered a second full fit + repaint).
+    var layoutChanged = false;
+    if (state.width !== w || state.height !== h) {
+      state.width = w;
+      state.height = h;
+      layoutChanged = true;
+    }
+    syncLayout();
+    // 2) Fit (at most one backing-store reallocation).
+    var fit = fitCanvasToDisplay(w, h);
+    var resizedByFallback = false;
+    if (fit === 0) {
       // First frame (before is-live layout) or hidden canvas: fall back to the
       // decoded dimensions; once live the next frame switches to display size.
       if (canvasEl.width !== w || canvasEl.height !== h) {
@@ -3149,11 +3193,14 @@ function markLive() {
         canvasCtx.imageSmoothingQuality = 'low';
         canvasCompositeMode = '';
         canvasDrawKey = '';
+        canvasPaintedKey = '';
+        resizedByFallback = true;
       }
     }
     var bw = canvasEl.width, bh = canvasEl.height;
     var key = bw + 'x' + bh + '|' + angle + '|' + sw + 'x' + sh + '|' + w + 'x' + h;
-    if (key !== canvasDrawKey) {
+    var transformChanged = key !== canvasDrawKey;
+    if (transformChanged) {
       canvasCtx.setTransform(bw / w, 0, 0, bh / h, 0, 0);
       if (angle === 90) {
         canvasCtx.translate(w, 0);
@@ -3162,23 +3209,26 @@ function markLive() {
       canvasDrawKey = key;
     }
     var wantComp = hevcNv12Fix ? 'copy' : 'source-over';
-    if (canvasCompositeMode !== wantComp) {
+    var compChanged = canvasCompositeMode !== wantComp;
+    if (compChanged) {
       canvasCtx.globalCompositeOperation = wantComp;
       canvasCompositeMode = wantComp;
     }
-    canvasCtx.drawImage(source, 0, 0, sw, sh);
-    if (hevcNv12Fix && hevcWarmupFrames > 0) {
-      // Windows Chrome hardware HEVC (NV12) can ghost in D3D11 compositing;
-      // warm up with a tiny sync readback for the first frames only.
-      hevcWarmupFrames--;
-      try { canvasCtx.getImageData(0, 0, 1, 1); } catch (err) {}
+    var paintKey = key + '|' + wantComp;
+    // forceDraw=true for freshly decoded frames / MSE frames; false for
+    // idempotent redraws (ResizeObserver noise), which then skip the expensive
+    // full-canvas drawImage when nothing actually changed.
+    if (forceDraw || resizedByFallback || fit === 1 || transformChanged || compChanged || paintKey !== canvasPaintedKey) {
+      canvasCtx.drawImage(source, 0, 0, sw, sh);
+      canvasPaintedKey = paintKey;
+      if (hevcNv12Fix && hevcWarmupFrames > 0) {
+        // Windows Chrome hardware HEVC (NV12) can ghost in D3D11 compositing;
+        // warm up with a tiny sync readback for the first frames only.
+        hevcWarmupFrames--;
+        try { canvasCtx.getImageData(0, 0, 1, 1); } catch (err) {}
+      }
     }
-    if (state.width !== w || state.height !== h) {
-      state.width = w;
-      state.height = h;
-      syncLayout();
-      updateMeta();
-    }
+    if (layoutChanged) updateMeta();
     syncCanvasVisibility();
   }
   function stopMsePresentation() {
@@ -3197,7 +3247,7 @@ function markLive() {
     // Draw the current frame right away: a static screen produces no new video
     // frames, so waiting for the next one made the rotate button look dead.
     if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-      drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight);
+      drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
     }
     if (videoEl.requestVideoFrameCallback) {
       var onVf = function () {
@@ -3208,7 +3258,7 @@ function markLive() {
           return;
         }
         if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-          drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight);
+          drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
         }
         msePresentKind = 'vfc';
         msePresentRaf = videoEl.requestVideoFrameCallback(onVf);
@@ -3225,7 +3275,7 @@ function markLive() {
         return;
       }
       if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-        drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight);
+        drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
       }
       msePresentKind = 'raf';
       msePresentRaf = requestAnimationFrame(tick);
@@ -3323,7 +3373,16 @@ function markLive() {
     railR.style.top = cy2 + 'px';
   }
   function redrawWcIfNeeded() {
-    if (state.wcActive && state.wcPlayer && state.wcPlayer.redrawLast) state.wcPlayer.redrawLast();
+    if (state.wcActive && state.wcPlayer && state.wcPlayer.redrawLast) {
+      state.wcPlayer.redrawLast();
+      return;
+    }
+    // MSE fallback with a rotated canvas: repaint from the live <video> so a
+    // window resize / fullscreen toggle never leaves a stale canvas size.
+    if (state.live && !state.wcActive && viewAngle(decodedW, decodedH) !== 0
+        && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
+    }
   }
   if (window.ResizeObserver) { new ResizeObserver(function () { positionRails(); redrawWcIfNeeded(); }).observe(stageEl); }
   window.addEventListener('resize', function () { positionRails(); redrawWcIfNeeded(); });
@@ -3491,15 +3550,11 @@ function markLive() {
       staleDropped: 0
     };
     state.wcPlayer = player;
-    function presentPendingFrame() {
-      player.presentRaf = 0;
-      var frame = player.pendingFrame;
-      if (!frame) return;
-      player.pendingFrame = null;
+    function presentFrameNow(frame) {
       if (player.closed) { try { frame.close(); } catch (err) {} return; }
       try {
         var w = frame.displayWidth, h = frame.displayHeight;
-        drawPresented(frame, w, h);
+        drawPresented(frame, w, h, true);
         if (!player.live) {
           player.live = true;
           state.wcActive = true;
@@ -3511,23 +3566,46 @@ function markLive() {
         // fullscreen can then repaint immediately even if the phone screen is
         // static and no new decoded frame arrives.
         if (player.lastFrame) { try { player.lastFrame.close(); } catch (err) {} }
-        try { player.lastFrame = frame.clone(); } catch (err) { player.lastFrame = null; }
+        try { player.lastFrame = frame.clone(); }
+        catch (err) {
+          try { player.lastFrame = new VideoFrame(frame); }
+          catch (err2) { player.lastFrame = null; }
+        }
       } catch (err) {
         onError(err);
       } finally {
         try { frame.close(); } catch (err) {}
       }
     }
+    function redrawLastNow() {
+      if (player.closed || !player.lastFrame) return;
+      try {
+        drawPresented(player.lastFrame, player.lastFrame.displayWidth, player.lastFrame.displayHeight, false);
+      } catch (err) {}
+    }
+    // One rAF scheduler for both paths: a freshly decoded frame always wins
+    // over redrawing the retained frame, and a rotate click made while a frame
+    // is pending presents that frame in the new orientation on the very next
+    // animation frame (the old separate rAF flags could drop the pending frame
+    // or defer the switch by an extra frame).
+    function runPresent() {
+      player.presentRaf = 0;
+      if (player.closed) return;
+      if (player.pendingFrame) {
+        var f = player.pendingFrame;
+        player.pendingFrame = null;
+        presentFrameNow(f);
+        return;
+      }
+      redrawLastNow();
+    }
+    function schedulePresent() {
+      if (!player.presentRaf) player.presentRaf = requestAnimationFrame(runPresent);
+    }
     player.redrawLast = function () {
-      if (player.closed || !player.lastFrame || player.presentRaf) return;
-      if (player.pendingFrame) { presentPendingFrame(); return; }
-      player.presentRaf = requestAnimationFrame(function () {
-        player.presentRaf = 0;
-        if (player.closed || !player.lastFrame) return;
-        try {
-          drawPresented(player.lastFrame, player.lastFrame.displayWidth, player.lastFrame.displayHeight);
-        } catch (err) {}
-      });
+      if (player.closed) return;
+      if (!player.lastFrame && !player.pendingFrame) return;
+      schedulePresent();
     };
     var decoder = new VideoDecoder({
       output: function (frame) {
@@ -3565,12 +3643,10 @@ function markLive() {
             player.staleDropped++;
           }
           player.pendingFrame = frame;
-          if (!player.presentRaf) {
-            if (!player.live) {
-              presentPendingFrame();
-            } else {
-              player.presentRaf = requestAnimationFrame(presentPendingFrame);
-            }
+          if (!player.live) {
+            runPresent();
+          } else {
+            schedulePresent();
           }
           // frame ownership transferred to pendingFrame
         } catch (err) {
