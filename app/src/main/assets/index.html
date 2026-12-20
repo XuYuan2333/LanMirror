@@ -1785,7 +1785,7 @@ function markLive() {
     }
   }
 
-  function scheduleReconnect() {
+  function scheduleReconnect(delayMs) {
     state.live = false;
     syncLayout();
     state.connecting = false;
@@ -1795,11 +1795,33 @@ function markLive() {
     ovSub.textContent = '正在自动重连…请确认手机端投屏仍开启，电脑与手机连接在同一个 Wi-Fi。';
     refreshPill();
     if (!reconnectTimer) {
+      var wait = typeof delayMs === 'number' ? Math.max(0, delayMs) : 1500;
       reconnectTimer = setTimeout(function () {
         reconnectTimer = null;
         startStream(false);
-      }, 1500);
+      }, wait);
     }
+  }
+
+  // Phone orientation flipped (source portrait ↔ landscape): do NOT attempt to
+  // hot-switch the decoder/player/MSE in place — run the already-proven fresh
+  // connection path instead. The phone keeps its scrcpy session running, so a
+  // reconnect only re-sends the cached new config and forces a keyframe; the
+  // page then builds a brand-new player / init segment / layout for the new
+  // orientation, which leaves no half-switched state behind. A short cooldown
+  // swallows the burst of config packets a rotation animation can emit.
+  var lastRotationReconnectAt = -1e9;
+  function reconnectForRotation() {
+    var now = performance.now();
+    if (now - lastRotationReconnectAt < 900) return;
+    lastRotationReconnectAt = now;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    scheduleReconnect(0);
+    ovTitle.textContent = '屏幕方向已变化';
+    ovSub.textContent = '正在按新方向重新连接画面…';
   }
 
   // ------------------------------------------------------------------
@@ -3282,6 +3304,18 @@ function markLive() {
   function displaySize(w, h) {
     return viewAngle(w, h) === 90 ? [h, w] : [w, h];
   }
+  // True when the incoming source size w×h has the opposite orientation
+  // (portrait ↔ landscape) of the frame currently being presented.
+  function isOrientationFlip(w, h) {
+    var pw = decodedW, ph = decodedH;
+    if (!(pw > 16 && ph > 16) && videoEl.videoWidth > 16 && videoEl.videoHeight > 16) {
+      pw = videoEl.videoWidth;
+      ph = videoEl.videoHeight;
+    }
+    if (!(pw > 16 && ph > 16) || !(w > 16 && h > 16)) return false;
+    if (pw === ph || w === h) return false;
+    return (pw > ph) !== (w > h);
+  }
   // Write the derived logical size into state (the only live-path writer).
   // Returns true when the logical size changed.
   function applyDisplayDims() {
@@ -4506,14 +4540,18 @@ function markLive() {
         if (msg.fps && player.muxer) player.muxer.fps = msg.fps;
         return;
       }
-      // Mid-stream config change (phone rotation / encoder restart, scrcpy
-      // restarts the encoder and broadcasts a fresh SPS/PPS on the same WS):
-      // reconfigure the live WebCodecs decoder IN PLACE. The old code tore
-      // the whole player down and rebuilt it asynchronously, which dropped
-      // the IDR that immediately follows the config; on some machines the
-      // rebuild never recovered and the frame stayed stuck until a manual
-      // reconnect. In-place reconfiguration keeps the last frame on screen
-      // and decodes the very next keyframe with the new codec config.
+      // v4.18.1: orientation flip (phone rotated between portrait and
+      // landscape) → do not hot-switch anything: run a clean reconnect. This
+      // is the same code path as the first connection, which is the one that
+      // has always worked; the server keeps its scrcpy session and simply
+      // resends the cached new config + a forced keyframe.
+      if (state.live && isOrientationFlip(msg.width, msg.height)) {
+        reconnectForRotation();
+        return;
+      }
+      // Same-orientation config change (e.g. resolution/fps switch) still
+      // reconfigures the live WebCodecs decoder IN PLACE so a static screen
+      // keeps its last frame while the encoder restarts.
       if (player && !player.closed && player.wc && msg.codec === codec && player.applyConfig) {
         var inPlace = false;
         try { inPlace = player.applyConfig(msg); } catch (errInPlace) { inPlace = false; }

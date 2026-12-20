@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.18.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.18.1 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.18.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.18.1.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.18.0（versionCode 52，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.18.1（versionCode 53，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.18.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.18.1`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,18 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.18.1：检测到屏幕方向翻转 → 直接走一次干净重连
+
+### 1. 做法
+- 手机从竖屏↔横屏翻转时，不再在连接中热切换解码器/MSE 播放器：`installConfig` 用 SPS 尺寸与当前呈现尺寸对比，发现方向翻转（竖↔横）就调用 `reconnectForRotation()`，立即（无 1.5 s 延迟）走首次连接验证过的完整重连路径。
+- 手机端 scrcpy 会话不会因此重启：重连只是新建一条 WS，服务端把已缓存的最新 config（新 SPS/PPS）重发并强制出一个关键帧，页面用全新播放器 / 初始化段 / 布局按新方向建立，不留任何"切换了一半"的状态。
+- 900 ms 冷却窗口吞掉旋转动画期间连续到达的多条 config，不会重复重连。
+- 同方向内的配置变化（改分辨率 / 帧率）仍保留原来的就地重配，不黑屏。
+
+### 2. 验证（Playwright + 无头 Chromium + JVM 服务端夹具）
+- 兼容(MSE) / 极速(WebCodecs) 两条路径：`/__rotate_stream` 触发方向翻转后页面确实新建连接（WS 连接数 +2：视频 + 音频），2.5 s 后稳定不回环，状态栏、视频尺寸、画布填充率全部按新方向正确。
+- 旋转按钮三态、窗口/全屏、点击坐标映射（误差 < 0.001）回归全部通过；错配夹具（config 方向与 SPS 相反）下仍按 SPS 正确呈现；无 JS 报错。
 
 ## v4.18.0：横竖屏代码整体重构（单一权威状态 + 单一同步入口）
 
