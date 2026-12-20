@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.16.1 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.17.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.16.1.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.17.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.16.1（versionCode 49，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.17.0（versionCode 50，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.16.1`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.17.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,25 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.17.0：修复横屏「画幅转了内容没有、触控识别不准」
+
+### 1. 根因
+- **旋转依赖 CSS `transform: rotate(90deg)` 作用在低延迟 canvas 上**：极速路径的画布用 `getContext('2d', { desynchronized: true })` 创建（低延迟画布走浏览器直通合成通道）。在部分 Windows GPU / 驱动组合上，被 CSS 旋转的低延迟 canvas 合成异常：外层画框按横屏尺寸排好（所以"画幅横过来了"），canvas 内容层却画面丢失（黑/空）或呈现位置与元素盒不一致；点击按 `getBoundingClientRect()`（横屏盒）换算，但屏幕上看不到对应内容，表现为"识别也不准"。
+- **中途切换配置复用了同一个硬件解码器**：手机横过来时 scrcpy 重启编码器、在同一条 WS 上广播新的分辨率与 SPS/PPS。v4.16.0 在原来的 `VideoDecoder` 上 `reset()+configure()` 复用硬件解码器；Media Foundation / D3D11VA 等硬解后端对"不重建实例的分辨率切换"支持不稳定，可能框已经转成横屏尺寸但后续不再输出帧（画面空），或输出停在旧帧导致触控坐标与画面不一致。
+- MSE 回退路径重建播放器后如果一直没有首帧，也没有超时兜底，会停在"框是横的、画面是空"的状态。
+
+### 2. 本次修复
+- **旋转直接画进位图，canvas 不再做 CSS 旋转**：`drawPresented` 按显示方向绘制——横屏时用上下文矩阵 `setTransform(0, bh/sw, -bw/sh, 0, bw, 0)` 把 90° 顺时针旋转烘焙到 canvas 位图里；`fitCanvasToDisplay` 的 canvas CSS 盒/背景存储始终就是横屏显示盒，`transform` 只剩 `translate(-50%, -50%)`。画布是普通直立的低延迟 canvas，合成、低延迟直通与点击命中盒三者永远一致，方向与之前 CSS 旋转版视觉完全一致（逐帧截图比对）。
+- 旋转点击仍同步重绘：点击时立刻用保留的上一帧 `lastFrame`（或 MSE 的 `<video>`）以新方向 `forceDraw` 重绘，静止画面也不等下一帧。
+- **中途切配置一律换全新 `VideoDecoder`**：`applyConfig` 不再 `reset()+configure()` 复用实例，而是用新 codecString/CSD 新建解码器实例并 `configure`，再关闭旧实例；播放器对象、canvas 与保留帧不变，无闪烁、不断音频、不需要重连。
+- **无帧超时兜底**：新解码器 1.2 s 内没有解出任何帧 → 自动再换一次新解码器并请求关键帧；仍无帧 → 触发一次自动完整重连。MSE 路径重建播放器后 3.5 s 仍未 live 同样自动重连。
+- `enforcePresentation` 150 ms 自检改为校验"canvas 直立无 rotate、wrap 与 canvas 盒尺寸一致、比例与期望方向一致"；发现漂移会重新适配并用保留帧强制重绘。
+
+### 3. 验证（Playwright + 无头 Chromium）
+- 像素级验证：两条路径在「手动点横屏（实时/静止画面）」「手机流中途旋转」「全屏横屏」下 canvas 采样亮度均正常（修复前只能验证 DOM 尺寸，无法发现内容缺失），横屏截图与 CSS 旋转版基线方向、纹理逐像素一致。
+- 坐标验证：抓页面发出的 `/api/tap`、`/api/swipe`，窗口/全屏/横屏/竖屏/先旋转再全屏/拖动/视口变化下相对坐标误差 < 0.001。
+- 旋转回归套件（中途竖→横→竖、按钮三态循环、全屏进出、watchdog 自愈）两条路径全部 PASS，无 JS 报错。
 
 ## v4.16.1：修复全屏后点击位置偏移 / 底部误触导航键
 
@@ -467,7 +486,7 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 
 > **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.16.1 APK（后连接客户端也能收到音频编码配置）。
+发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.17.0 APK（后连接客户端也能收到音频编码配置）。
 
 - 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 声音 / 文字 / 全屏）；内置品牌应用图标
 - 电脑端声音：客户端内置 AAC 解码 + SDL 低延迟音频输出，底部“声音/静音”一键切换

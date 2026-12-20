@@ -3172,14 +3172,18 @@ function markLive() {
     if (!isFinite(sc) || sc <= 0) return 0;
     var boxW = Math.min(availW, dw * sc);
     var boxH = Math.min(availH, dh * sc);
-    // Unrotated canvas CSS box (before the CSS rotation).
-    var cssW = angle === 90 ? boxH : boxW;
-    var cssH = angle === 90 ? boxW : boxH;
+    // v4.17: rotation is baked into the canvas bitmap (see drawPresented), so
+    // the canvas CSS box is ALWAYS the display-orientation box — no CSS
+    // rotate() on the canvas element. Low-latency (desynchronized) canvases
+    // on some Windows GPU stacks failed to composite a CSS-rotated layer
+    // (box turned landscape, picture vanished, hit-testing drifted).
+    var cssW = boxW;
+    var cssH = boxH;
     var key = quick + '|' + Math.round(availW) + 'x' + Math.round(availH)
       + '|' + boxW.toFixed(2) + 'x' + boxH.toFixed(2);
     if (key === canvasFitKey && canvasEl.width > 1 && canvasEl.height > 1) return 2;
-    var bw = Math.max(2, Math.round(cssW * dpr));
-    var bh = Math.max(2, Math.round(cssH * dpr));
+    var bw = Math.max(2, Math.round(boxW * dpr));
+    var bh = Math.max(2, Math.round(boxH * dpr));
     // Cap the backing store (~1.3 MP): a full-window landscape box at DPR 1.5
     // is ~1.9 MP, which makes every drawImage needlessly expensive on CPU /
     // software raster while the phone stream itself is only 960-1080 px wide.
@@ -3198,7 +3202,7 @@ function markLive() {
     var wCss = cssW.toFixed(2) + 'px', hCss = cssH.toFixed(2) + 'px';
     if (canvasEl.style.width !== wCss) { canvasEl.style.width = wCss; changed = true; }
     if (canvasEl.style.height !== hCss) { canvasEl.style.height = hCss; changed = true; }
-    var tf = 'translate(-50%, -50%)' + (angle === 90 ? ' rotate(90deg)' : '');
+    var tf = 'translate(-50%, -50%)';
     if (canvasEl.style.transform !== tf) { canvasEl.style.transform = tf; changed = true; }
     var backingChanged = false;
     if (!cssOnly && (canvasEl.width !== bw || canvasEl.height !== bh)) {
@@ -3212,7 +3216,10 @@ function markLive() {
       canvasCtx.imageSmoothingEnabled = true;
       canvasCtx.imageSmoothingQuality = 'low';
     }
-    canvasFitKey = key;
+    // A css-only fit never reallocates the backing store; only cache its key
+    // when the backing already matches, otherwise the next real frame must
+    // run a full fit (baked rotation needs the backing in display orientation).
+    if (!cssOnly || (canvasEl.width === bw && canvasEl.height === bh)) canvasFitKey = key;
     presentedAngle = angle;
     if (!changed) return 2;
     if (backingChanged) {
@@ -3253,19 +3260,19 @@ function markLive() {
     var resizedByFallback = false;
     if (fit === 0) {
       // First frame (before is-live layout) or hidden canvas: fall back to the
-      // decoded dimensions; once live the next frame switches to display size.
+      // display dimensions; once live the next frame switches to fitted size.
       if (canvasWrapEl) {
         canvasWrapEl.style.width = dw + 'px';
         canvasWrapEl.style.height = dh + 'px';
       }
-      if (canvasEl.style.width !== sw + 'px') canvasEl.style.width = sw + 'px';
-      if (canvasEl.style.height !== sh + 'px') canvasEl.style.height = sh + 'px';
-      var tf0 = 'translate(-50%, -50%)' + (angle === 90 ? ' rotate(90deg)' : '');
+      if (canvasEl.style.width !== dw + 'px') canvasEl.style.width = dw + 'px';
+      if (canvasEl.style.height !== dh + 'px') canvasEl.style.height = dh + 'px';
+      var tf0 = 'translate(-50%, -50%)';
       if (canvasEl.style.transform !== tf0) canvasEl.style.transform = tf0;
       presentedAngle = angle;
-      if (canvasEl.width !== sw || canvasEl.height !== sh) {
-        canvasEl.width = sw;
-        canvasEl.height = sh;
+      if (canvasEl.width !== dw || canvasEl.height !== dh) {
+        canvasEl.width = dw;
+        canvasEl.height = dh;
         canvasCtx.imageSmoothingEnabled = true;
         canvasCtx.imageSmoothingQuality = 'low';
         canvasCompositeMode = '';
@@ -3274,12 +3281,21 @@ function markLive() {
         resizedByFallback = true;
       }
     }
-    // 3) Draw the bitmap UNROTATED (natural orientation). Rotation is CSS.
+    // 3) Draw in DISPLAY orientation. For angle 90 the 90° clockwise rotation
+    // is baked into the canvas bitmap via a context matrix instead of a CSS
+    // transform on the canvas element: the canvas stays an upright element,
+    // so the compositor / low-latency canvas path / pointer rect all see the
+    // exact same picture box.
     var bw = canvasEl.width, bh = canvasEl.height;
-    var key = bw + 'x' + bh + '|' + sw + 'x' + sh;
+    var key = bw + 'x' + bh + '|' + sw + 'x' + sh + '|' + angle;
     var transformChanged = key !== canvasDrawKey;
     if (transformChanged) {
-      canvasCtx.setTransform(bw / sw, 0, 0, bh / sh, 0, 0);
+      if (angle === 90) {
+        // source (u,v) -> display (sh - v, u) scaled into the backing store
+        canvasCtx.setTransform(0, bh / sw, -bw / sh, 0, bw, 0);
+      } else {
+        canvasCtx.setTransform(bw / sw, 0, 0, bh / sh, 0, 0);
+      }
       canvasDrawKey = key;
     }
     var wantComp = hevcNv12Fix ? 'copy' : 'source-over';
@@ -3481,13 +3497,19 @@ function markLive() {
       // Also verify the DOM truth (in case some code path reset styles
       // without going through the fit bookkeeping).
       var tf = canvasEl.style.transform || '';
-      if ((tf.indexOf('rotate(90deg)') >= 0) !== (ang === 90)) drift = true;
+      // v4.17: rotation is baked into the bitmap; a leftover CSS rotate() on
+      // the canvas element is drift and must be cleared.
+      if (tf.indexOf('rotate') >= 0) drift = true;
       if (document.body.classList.contains('layout-land') !== (wantW > wantH)) drift = true;
-      if (canvasWrapEl) {
+      if (wantWc && canvasWrapEl) {
         var ww = parseFloat(canvasWrapEl.style.width);
         var wh = parseFloat(canvasWrapEl.style.height);
         if (!(ww > 1) || !(wh > 1)
             || Math.abs((ww / wh) - (wantW / wantH)) > 0.08 * (wantW / wantH)) drift = true;
+        var cwPx = parseFloat(canvasEl.style.width);
+        var chPx = parseFloat(canvasEl.style.height);
+        if (!(cwPx > 1) || !(chPx > 1) || !(ww > 1) || !(wh > 1)
+            || Math.abs(cwPx / ww - 1) > 0.03 || Math.abs(chPx / wh - 1) > 0.03) drift = true;
       }
     }
     if (!drift) return;
@@ -3499,11 +3521,40 @@ function markLive() {
       lastLayoutSig = '';
       syncLayout();
       fitCanvasToDisplay(decodedW, decodedH, ang, true);
+      // v4.17: the bitmap carries the rotation now, so a geometry self-heal
+      // must also repaint from the freshest source with forceDraw.
+      if (state.wcActive && state.wcPlayer && !state.wcPlayer.closed && state.wcPlayer.lastFrame) {
+        try {
+          drawPresented(state.wcPlayer.lastFrame, state.wcPlayer.lastFrame.displayWidth,
+            state.wcPlayer.lastFrame.displayHeight, true);
+        } catch (errR) {}
+      } else if (!state.wcActive && ang !== 0 && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        try { drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true); } catch (errV) {}
+      }
       syncCanvasVisibility();
       updateMeta();
     } catch (err) {}
   }
   setInterval(enforcePresentation, 150);
+  // v4.17: after a mid-stream config change the fresh WebCodecs decoder must
+  // emit frames quickly. If it stays silent (driver-level stall), retry once
+  // with another fresh decoder + keyframe request, then fall back to a clean
+  // full reconnect — never leave a rotated box with no picture.
+  setInterval(function () {
+    if (!state.live || !state.wcActive) return;
+    var p = state.wcPlayer;
+    if (!p || p.closed || !p.configChangedAt) return;
+    if (p.framesSinceConfig > 0) { p.configChangedAt = 0; return; }
+    if (performance.now() - p.configChangedAt < 1200) return;
+    p.configChangedAt = 0;
+    p.configRetries = (p.configRetries || 0) + 1;
+    if (p.lastConfigMsg && p.configRetries <= 1) {
+      try { p.applyConfig(p.lastConfigMsg); } catch (err) {}
+      try { requestKeyframeOn(wsConn); } catch (err2) {}
+    } else {
+      try { scheduleReconnect(); } catch (err3) {}
+    }
+  }, 300);
   function syncRotateUi() {
     var l = $('rotateLabel');
     if (l) l.textContent = state.rotateMode === 'land' ? '横屏' : state.rotateMode === 'port' ? '竖屏' : '自动';
@@ -3701,7 +3752,11 @@ function markLive() {
       pendingFrame: null,
       lastFrame: null,
       presentRaf: 0,
-      staleDropped: 0
+      staleDropped: 0,
+      configChangedAt: 0,
+      framesSinceConfig: 0,
+      lastConfigMsg: null,
+      configRetries: 0
     };
     state.wcPlayer = player;
     function presentFrameNow(frame) {
@@ -3761,10 +3816,10 @@ function markLive() {
       if (!player.lastFrame && !player.pendingFrame) return;
       schedulePresent();
     };
-    var decoder = new VideoDecoder({
-      output: function (frame) {
+    function onDecodedFrame(frame) {
         try {
           if (player.closed) { frame.close(); return; }
+          player.framesSinceConfig++;
           if (!player.formatChecked) {
             player.formatChecked = true;
             var ua = navigator.userAgent || '';
@@ -3807,12 +3862,17 @@ function markLive() {
           try { frame.close(); } catch (e2) {}
           onError(err);
         }
-      },
-      error: function (err) {
-        wcFailed[codecName] = true;
-        onError(err || new Error('decoder error'));
-      }
-    });
+    }
+    function onDecoderError(err) {
+      wcFailed[codecName] = true;
+      onError(err || new Error('decoder error'));
+    }
+    function makeDecoder(decoderCfg) {
+      var d = new VideoDecoder({ output: onDecodedFrame, error: onDecoderError });
+      try { d.configure(decoderCfg); }
+      catch (err) { try { d.close(); } catch (e2) {} throw err; }
+      return d;
+    }
     // Chrome picks the requested decoder: prefer-software keeps decode in the
     // renderer (same low-delay model as the native FFmpeg client); auto hands
     // the decision to the browser.
@@ -3821,8 +3881,7 @@ function markLive() {
       optimizeForLatency: true,
       hardwareAcceleration: accel
     };
-    decoder.configure(player.decoderCfg);
-    player.decoder = decoder;
+    player.decoder = makeDecoder(player.decoderCfg);
     function requestKeySoon(now) {
       if (!player.lastKeyReq || now - player.lastKeyReq >= 300) {
         player.lastKeyReq = now;
@@ -3929,7 +3988,7 @@ function markLive() {
     // SPS/PPS). Keeps the player object, the retained last frame and the
     // canvas untouched; the next keyframe carries the new CSD in-band.
     player.applyConfig = function (msg) {
-      if (player.closed || !player.decoder || player.decoder.state === 'closed') return false;
+      if (player.closed) return false;
       var csd0 = msg.csd0 ? b64ToBytes(msg.csd0) : new Uint8Array(0);
       var csd1 = msg.csd1 ? b64ToBytes(msg.csd1) : new Uint8Array(0);
       var info;
@@ -3941,14 +4000,22 @@ function markLive() {
         hardwareAcceleration: player.decodeAccel
       };
       var nextCsd = wcConcat(csd0, csd1);
+      // v4.17: ALWAYS build a brand-new VideoDecoder for the new stream config
+      // instead of reset()+configure() on the live decoder. Hardware (Media
+      // Foundation / D3D11VA) decoders handle coded-size changes reliably only
+      // on a fresh instance; reusing the decoder could leave the frame box
+      // rotated but no frames ever coming out (blank picture, stale touch
+      // mapping). The player object, canvas and retained lastFrame stay, so
+      // there is no flicker and no reconnect needed.
+      var newDecoder;
       try {
-        // reset() aborts pending decode work silently (no error callback),
-        // then configure() installs the new codec string / level.
-        player.decoder.reset();
-        player.decoder.configure(nextCfg);
+        newDecoder = makeDecoder(nextCfg);
       } catch (err2) {
         return false;
       }
+      var oldDecoder = player.decoder;
+      player.decoder = newDecoder;
+      try { if (oldDecoder && oldDecoder.state !== 'closed') oldDecoder.close(); } catch (errClose) {}
       if (player.pendingFrame) { try { player.pendingFrame.close(); } catch (err3) {} player.pendingFrame = null; }
       player.sig = [msg.codec || codecName, msg.width, msg.height, msg.csd0 || '', msg.csd1 || ''].join('|');
       player.baseCsd = nextCsd;
@@ -3961,6 +4028,9 @@ function markLive() {
       player.recvByPts = {};
       player.recvCount = 0;
       player.formatChecked = false;
+      player.lastConfigMsg = msg;
+      player.configChangedAt = performance.now();
+      player.framesSinceConfig = 0;
       return true;
     };
     return player;
@@ -4305,7 +4375,17 @@ function markLive() {
         }
         // A mid-stream config (rotation) is always followed by a fresh IDR from
         // the restarted encoder; only the initial setup needs a nudge.
-        if (!settled) requestKeyframeOn(ws);
+        if (settled) {
+          // A player rebuilt after a mid-stream config must go live quickly;
+          // if it never produces a frame, recover with a clean auto reconnect
+          // instead of leaving a rotated box with no picture.
+          setTimeout(function () {
+            if (gen !== connectGeneration) return;
+            if (player === created && !created.closed && !created.live) scheduleReconnect();
+          }, 3500);
+        } else {
+          requestKeyframeOn(ws);
+        }
       };
       var createMse = function () {
         if (codec === 'av1') {
