@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.17.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.17.1 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.17.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.17.1.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.17.0（versionCode 50，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.17.1（versionCode 51，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.17.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.17.1`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,24 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.17.1：修复横竖屏后「外框方向对、里面画面方向反 / 触控失灵」
+
+### 1. 根因
+- 旋转时会重启 scrcpy 编码器并推送新的 SPS/PPS。服务端在刷新 config 时用「当前显示尺寸」估算宽高；ColorOS 上本应用的 DisplayInfo/Configuration 刷新可能滞后于 scrcpy-server，导致广播给电脑端的 `width/height` 与编码器实际输出的方向相反（截图里就是外框 2376×1080 横屏、里面却是 1080×2376 竖屏条，或反过来）。
+- 浏览器（兼容/MSE 路径）用这个方向错误的宽高生成 fMP4 初始化段：`<video>` 元素盒按错误方向排布，真实解码帧被 `object-fit: contain` 缩成一条居中窄条，页面状态栏也显示反了的尺寸。
+- 同时手机端注入触控时带的 `screenSize` 也是错的，而 scrcpy-server 的 `PositionMapper` 发现 `screenSize != 当前 videoSize` 会**直接丢弃点击**，所以点击/滑动「识别不准」甚至无效。
+
+### 2. 本次修复
+- **以编码码流 SPS 为唯一权威尺寸**：新增 `SpsInfo`（服务端 Java）与页面内 H.264/H.265 SPS 解析，双方都从新 config 的 SPS 解析真实编码宽高（含裁剪），不再依赖会滞后的显示尺寸。
+- 服务端 `ScrcpySession` 广播 config、以及 `activeDims()`（触控坐标与 `screenSize`）都改用 SPS 尺寸，和 scrcpy-server 的 `videoSize` 严格一致，点击不再被丢弃；`rotationCheck` 不再用估算值回写帧尺寸。
+- 页面 `installConfig` 收到 config 时也用 SPS 尺寸覆盖 `width/height` 再构建 MSE 初始化段，`<video>` 盒、布局、状态栏、触控映射与真实画面方向永远一致；中途重建 MSE 时在 `loadedmetadata` 立即同步布局。
+- Windows 客户端同步受益（它同样读取服务端 config 的 width/height 配置解码器）。
+
+### 3. 验证
+- 故意构造「config 宽高方向与 SPS/画面相反」的错配夹具（模拟 ColorOS 实测故障）：网页端初始与旋转后均自动采用 SPS 尺寸，外框/状态栏/`videoWidth×videoHeight` 与画面方向一致，画面铺满无黑边窄条。
+- 既有旋转回归（中途竖→横→竖、按钮三态、全屏、点击/拖动映射）在兼容(MSE)与极速(WebCodecs)两条路径全部 PASS，无 JS 报错。
+- SPS 解析单测覆盖 H.264 Baseline/High 与 H.265（540×1170、1170×540、720×1280 等）。
 
 ## v4.17.0：修复横屏「画幅转了内容没有、触控识别不准」
 

@@ -1952,6 +1952,154 @@ function markLive() {
     return (((x << 16) | (x >>> 16)) >>> 0);
   }
 
+  // ------------------------------------------------------------------
+  // SPS size extraction (authoritative coded frame size)
+  // ------------------------------------------------------------------
+  function spsBitReader(bytes) {
+    var bitPos = 0;
+    var len = bytes.length;
+    function u(n) {
+      var v = 0;
+      for (var i = 0; i < n; i++) {
+        var bi = bitPos >>> 3;
+        if (bi >= len) throw new Error('sps eof');
+        v = (v * 2) + ((bytes[bi] >>> (7 - (bitPos & 7))) & 1);
+        bitPos++;
+      }
+      return v;
+    }
+    function ue() {
+      var zeros = 0;
+      while (u(1) === 0) {
+        zeros++;
+        if (zeros > 31) throw new Error('sps ue');
+      }
+      if (zeros === 0) return 0;
+      return (Math.pow(2, zeros) - 1) + u(zeros);
+    }
+    function se() {
+      var v = ue();
+      var mag = Math.floor((v + 1) / 2);
+      return (v & 1) ? mag : -mag;
+    }
+    return { u: u, ue: ue, se: se };
+  }
+
+  function skipScalingList(r, size) {
+    var lastScale = 8, nextScale = 8;
+    for (var j = 0; j < size; j++) {
+      if (nextScale !== 0) {
+        var delta = r.se();
+        nextScale = (lastScale + delta + 256) % 256;
+      }
+      lastScale = (nextScale === 0) ? lastScale : nextScale;
+    }
+  }
+
+  function parseAvcSpsDims(sps) {
+    var r = spsBitReader(unescapeNal(sps.subarray(1)));
+    var profileIdc = r.u(8);
+    r.u(8); // constraint flags
+    r.u(8); // level_idc
+    r.ue(); // seq_parameter_set_id
+    var chromaFormatIdc = 1;
+    var separateColourPlane = 0;
+    if (profileIdc === 100 || profileIdc === 110 || profileIdc === 122 || profileIdc === 244
+        || profileIdc === 44 || profileIdc === 83 || profileIdc === 86 || profileIdc === 118
+        || profileIdc === 128 || profileIdc === 138 || profileIdc === 139 || profileIdc === 134
+        || profileIdc === 135) {
+      chromaFormatIdc = r.ue();
+      if (chromaFormatIdc === 3) separateColourPlane = r.u(1);
+      r.ue(); // bit_depth_luma_minus8
+      r.ue(); // bit_depth_chroma_minus8
+      r.u(1); // qpprime_y_zero_transform_bypass_flag
+      if (r.u(1) === 1) {
+        var count = chromaFormatIdc !== 3 ? 8 : 12;
+        for (var i = 0; i < count; i++) {
+          if (r.u(1) === 1) skipScalingList(r, i < 6 ? 16 : 64);
+        }
+      }
+    }
+    r.ue(); // log2_max_frame_num_minus4
+    var pocType = r.ue();
+    if (pocType === 0) {
+      r.ue();
+    } else if (pocType === 1) {
+      r.u(1);
+      r.se();
+      r.se();
+      var numRef = r.ue();
+      for (var k = 0; k < numRef; k++) r.se();
+    }
+    r.ue(); // max_num_ref_frames
+    r.u(1); // gaps_in_frame_num_value_allowed_flag
+    var widthMbs = r.ue() + 1;
+    var heightMapUnits = r.ue() + 1;
+    var frameMbsOnly = r.u(1);
+    if (frameMbsOnly === 0) r.u(1);
+    r.u(1); // direct_8x8_inference_flag
+    var cropLeft = 0, cropRight = 0, cropTop = 0, cropBottom = 0;
+    if (r.u(1) === 1) {
+      cropLeft = r.ue();
+      cropRight = r.ue();
+      cropTop = r.ue();
+      cropBottom = r.ue();
+    }
+    var subW, subH;
+    if (separateColourPlane === 1 || chromaFormatIdc === 0) {
+      subW = 1; subH = 1;
+    } else if (chromaFormatIdc === 1) {
+      subW = 2; subH = 2;
+    } else if (chromaFormatIdc === 2) {
+      subW = 2; subH = 1;
+    } else {
+      subW = 1; subH = 1;
+    }
+    var w = widthMbs * 16 - (cropLeft + cropRight) * subW;
+    var h = (2 - frameMbsOnly) * heightMapUnits * 16 - (cropTop + cropBottom) * subH * (2 - frameMbsOnly);
+    if (w < 16 || h < 16 || w > 16384 || h > 16384) return null;
+    return [w, h];
+  }
+
+  function parseHevcSpsDims(sps) {
+    if (sps.length < 8) return null;
+    var r = spsBitReader(unescapeNal(sps.subarray(2)));
+    r.u(4); // sps_video_parameter_set_id
+    var maxSubLayersMinus1 = r.u(3);
+    r.u(1); // sps_temporal_id_nesting_flag
+    r.u(2); r.u(1); r.u(5); // general profile space/tier/idc
+    r.u(32); // general_profile_compatibility_flags
+    r.u(4);  // source/constraint flags
+    r.u(44); // general_reserved_zero_44bits
+    r.u(8);  // general_level_idc
+    if (maxSubLayersMinus1 > 0) {
+      var profilePresent = [], levelPresent = [];
+      for (var i = 0; i < maxSubLayersMinus1; i++) {
+        profilePresent.push(r.u(1));
+        levelPresent.push(r.u(1));
+      }
+      for (var j = maxSubLayersMinus1; j < 8; j++) r.u(2);
+      for (var m = 0; m < maxSubLayersMinus1; m++) {
+        if (profilePresent[m]) { r.u(2); r.u(1); r.u(5); r.u(32); r.u(4); r.u(44); }
+        if (levelPresent[m]) r.u(8);
+      }
+    }
+    r.ue(); // sps_seq_parameter_set_id
+    var chromaFormatIdc = r.ue();
+    if (chromaFormatIdc === 3) r.u(1); // separate_colour_plane_flag
+    var w = r.ue();
+    var h = r.ue();
+    var subW = (chromaFormatIdc === 1 || chromaFormatIdc === 2) ? 2 : 1;
+    var subH = (chromaFormatIdc === 1) ? 2 : 1;
+    if (r.u(1) === 1) {
+      var left = r.ue(), right = r.ue(), top = r.ue(), bottom = r.ue();
+      w -= subW * (left + right);
+      h -= subH * (top + bottom);
+    }
+    if (w < 16 || h < 16 || w > 16384 || h > 16384) return null;
+    return [w, h];
+  }
+
   function buildCodecInfo(codecName, csd0, csd1) {
     if (codecName === 'av1') {
       // AV1 uses raw OBUs (no SPS/PPS header). WebCodecs accepts a generic
@@ -1992,7 +2140,14 @@ function markLive() {
       for (i = 0; i < spsList.length; i++) avccParts.push(u16(spsList[i].length), spsList[i]);
       avccParts.push(u8(ppsList.length & 255));
       for (i = 0; i < ppsList.length; i++) avccParts.push(u16(ppsList[i].length), ppsList[i]);
-      return { codecString: codecString, configBox: box('avcC', avccParts) };
+      var avcDims = null;
+      try { avcDims = parseAvcSpsDims(sps); } catch (errAvc) { avcDims = null; }
+      return {
+        codecString: codecString,
+        configBox: box('avcC', avccParts),
+        spsWidth: avcDims ? avcDims[0] : 0,
+        spsHeight: avcDims ? avcDims[1] : 0
+      };
     }
 
     var hsps = unescapeNal(spsList[0]);
@@ -2029,7 +2184,14 @@ function markLive() {
       hvccParts.push(u16(list.length));
       for (var j = 0; j < list.length; j++) hvccParts.push(u16(list[j].length), list[j]);
     }
-    return { codecString: hevcCodecString, configBox: box('hvcC', hvccParts) };
+    var hevcDims = null;
+    try { hevcDims = parseHevcSpsDims(spsList[0]); } catch (errHevc) { hevcDims = null; }
+    return {
+      codecString: hevcCodecString,
+      configBox: box('hvcC', hvccParts),
+      spsWidth: hevcDims ? hevcDims[0] : 0,
+      spsHeight: hevcDims ? hevcDims[1] : 0
+    };
   }
 
   function buildInitSegment(codecName, info, width, height) {
@@ -4324,6 +4486,26 @@ function markLive() {
     }
 
     function installConfig(msg) {
+      // The H.264/H.265 SPS is the ground truth for the coded frame size.
+      // The phone can rotate mid-session; if the server-provided width/height
+      // lag behind the restarted encoder (ColorOS display info race), using
+      // them for the fMP4 track box makes Chromium letterbox a portrait
+      // picture inside a landscape element (or vice versa) and sends touch
+      // coordinates in the wrong coordinate space. Prefer the SPS size.
+      try {
+        var _d0 = msg.csd0 ? b64ToBytes(msg.csd0) : new Uint8Array(0);
+        var _d1 = msg.csd1 ? b64ToBytes(msg.csd1) : new Uint8Array(0);
+        var _ci = buildCodecInfo(codec, _d0, _d1);
+        if (_ci && _ci.spsWidth > 16 && _ci.spsHeight > 16) {
+          if (msg.width !== _ci.spsWidth || msg.height !== _ci.spsHeight) {
+            var _fixed = {};
+            for (var _k in msg) _fixed[_k] = msg[_k];
+            _fixed.width = _ci.spsWidth;
+            _fixed.height = _ci.spsHeight;
+            msg = _fixed;
+          }
+        }
+      } catch (errDims) {}
       var sig = [msg.codec || codec, msg.width, msg.height, msg.csd0 || '', msg.csd1 || ''].join('|');
       if (player && sig === player.sig) {
         if (msg.fps && player.muxer) player.muxer.fps = msg.fps;
@@ -5085,7 +5267,28 @@ function markLive() {
     tryPlayVideo();
     if (msePlayer) checkMseLive(msePlayer);
   });
-  videoEl.addEventListener('loadedmetadata', tryPlayVideo);
+  videoEl.addEventListener('loadedmetadata', function () {
+    tryPlayVideo();
+    // Mid-stream MSE rebuild (rotation / encoder restart): the replacement
+    // MediaSource already knows its exact (SPS-derived) display size as soon
+    // as metadata is loaded. Sync layout/meta/presentation immediately instead
+    // of waiting for the first decoded frame, so the phone frame never sits in
+    // the old orientation while the new one is spinning up.
+    if (msePlayer && !msePlayer.wc && !msePlayer.closed && state.live
+        && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      try {
+        decodedW = videoEl.videoWidth;
+        decodedH = videoEl.videoHeight;
+        var angM = viewAngle(decodedW, decodedH);
+        state.width = angM === 90 ? decodedH : decodedW;
+        state.height = angM === 90 ? decodedW : decodedH;
+        syncLayout();
+        updateMeta();
+        refreshPresentation();
+        syncCanvasVisibility();
+      } catch (errMeta) {}
+    }
+  });
   videoEl.addEventListener('error', function () {
     if (msePlayer && msePlayer.onError) {
       var ve = videoEl.error;

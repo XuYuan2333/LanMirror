@@ -225,13 +225,18 @@ public class CastService extends Service {
                 if (size.x == realW && size.y == realH) return;
                 realW = size.x;
                 realH = size.y;
-                int[] dims = ScrcpySession.scrcpyDims(realW, realH, resolutionCode);
-                frameW = dims[0];
-                frameH = dims[1];
-                encoderW = dims[0];
-                encoderH = dims[1];
+                // Frame dimensions come from the encoder's SPS (parsed in
+                // ScrcpySession when the restarted encoder sends its new
+                // config). Do not overwrite them with the display-size guess
+                // here: that estimate could still lag the rotation and would
+                // fight with the authoritative SPS size until the next config.
+                if (!encoderRunning) {
+                    int[] dims = ScrcpySession.scrcpyDims(realW, realH, resolutionCode);
+                    frameW = dims[0];
+                    frameH = dims[1];
+                }
                 CastState.updateFrameInfo(frameW, frameH, realW, realH);
-                pipelineStage = "屏幕方向变化 " + realW + "x" + realH + " → " + frameW + "x" + frameH;
+                pipelineStage = "屏幕方向变化 " + realW + "x" + realH;
                 return;
             }
             if (mediaProjection == null) return;

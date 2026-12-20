@@ -584,7 +584,22 @@ final class ScrcpySession {
                     // deduplicates repeated SPS/PPS entries.
                     int outW = videoW;
                     int outH = videoH;
-                    if (dimensionProvider != null) {
+                    // The SPS is the ground truth for what the encoder really
+                    // outputs. Reading the display size here raced with the
+                    // device rotation (our app's display info could still
+                    // report the previous orientation while scrcpy-server had
+                    // already restarted its encoder), which made the browser
+                    // build its container / touch mapping for the opposite
+                    // orientation. Parse the coded size from the SPS first;
+                    // only fall back to the display-size estimate if the SPS
+                    // cannot be parsed.
+                    int[] spsDims = SpsInfo.dims(codecName, csd);
+                    if (spsDims != null && spsDims[0] > 1 && spsDims[1] > 1) {
+                        outW = spsDims[0];
+                        outH = spsDims[1];
+                        videoW = outW;
+                        videoH = outH;
+                    } else if (dimensionProvider != null) {
                         int[] dims = dimensionProvider.currentDims();
                         if (dims != null && dims.length == 2 && dims[0] > 1 && dims[1] > 1) {
                             outW = dims[0];
