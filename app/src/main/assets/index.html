@@ -1074,8 +1074,12 @@
   body.fs .workspace { padding: 0; gap: 0; }
   body.fs .stage-wrap { position: fixed; inset: 0; z-index: 10; background: #000; justify-content: flex-start; }
   body.fs .stage {
+    /* v4.16.1: no height:100% here — it overrode the 58px bottom inset, so
+       the fullscreen picture ran underneath the fixed phone nav bar and
+       clicks on the bottom of the phone screen hit the nav buttons (and the
+       picture box no longer matched the stage used by fitCanvasToDisplay). */
     position: absolute; inset: 0 0 58px 0; padding: 0; margin: 0;
-    max-width: none; max-height: none; width: 100%; height: 100%;
+    max-width: none; max-height: none; width: 100%;
     border-radius: 0; background: #000; box-shadow: none;
     display: flex; align-items: center; justify-content: center;
   }
@@ -5213,6 +5217,34 @@ function markLive() {
   // Unclamped version used while dragging: Android touch input is allowed to
   // move outside the display bounds (x < 0 or x > 1) once a gesture has begun,
   // which is what lets a drag keep going after the mouse leaves the phone frame.
+  // Logical interactive box of a surface element. In fullscreen the MSE
+  // <video> is stretched to fill the stage with object-fit: contain, so its
+  // element box includes pillarbox / letterbox bars while the phone picture
+  // is only the centered content box. Pointer mapping must use the picture
+  // box, otherwise fullscreen clicks land offset (the wider the window, the
+  // bigger the error). Canvas surfaces already size to the exact picture box.
+  function surfaceRect(el) {
+    var r = el.getBoundingClientRect();
+    if (el === videoEl && r.width > 0 && r.height > 0
+        && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      var fit = '';
+      try { fit = (getComputedStyle(videoEl).objectFit || '').toLowerCase(); } catch (err) {}
+      if (fit === 'contain' || fit === 'scale-down') {
+        var va = videoEl.videoWidth / videoEl.videoHeight;
+        var ea = r.width / r.height;
+        if (va > ea + 1e-6) {
+          var ch = r.width / va;
+          return { left: r.left, top: r.top + (r.height - ch) / 2, width: r.width, height: ch };
+        }
+        if (va < ea - 1e-6) {
+          var cw = r.height * va;
+          return { left: r.left + (r.width - cw) / 2, top: r.top, width: cw, height: r.height };
+        }
+      }
+    }
+    return r;
+  }
+
   function rawNormalizedPoint(clientX, clientY, rect) {
     var nx = (clientX - rect.left) / rect.width;
     var ny = (clientY - rect.top) / rect.height;
@@ -5475,7 +5507,7 @@ function markLive() {
         finishPointer(null, true);
       }
       event.preventDefault();
-      var rect = el.getBoundingClientRect();
+      var rect = surfaceRect(el);
       var start = normalizedPoint(event.clientX, event.clientY, rect);
       activePointer = {
         id: event.pointerId,

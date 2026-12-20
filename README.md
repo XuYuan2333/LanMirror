@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.16.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.16.1 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.16.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.16.1.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.16.0（versionCode 48，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.16.1（versionCode 49，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.16.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.16.1`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,21 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.16.1：修复全屏后点击位置偏移 / 底部误触导航键
+
+### 1. 根因
+- **兼容（MSE）播放路径**：全屏 CSS 把 `<video>` 拉成整个舞台大小（如 1500×860）并用 `object-fit: contain` 显示竖屏画面，真实画面只占居中的一条（约 397×860），两侧是黑边。旧版 `bindSurface` 用 `el.getBoundingClientRect()`（含黑边的元素外盒）归一化鼠标坐标，点画面中间会被映射成偏左/偏右的位置，宽屏窗口下偏移很大；点在黑边上也会发出触摸坐标。
+- **极速（WebCodecs / canvas）路径**：全屏 `.stage` 同时写了 `inset: 0 0 58px 0` 和 `height: 100%`，后者覆盖了底部 58px 预留，画面一直铺到视口底边，被固定在底部的三大金刚导航条（返回/主页/任务）盖住。点手机屏幕底部区域实际点到导航按钮，表现为“位置不对”。
+
+### 2. 本次修复
+- 新增 `surfaceRect(el)`：全屏下 `<video>` 若为 `object-fit: contain / scale-down`，按 `videoWidth / videoHeight` 与元素尺寸计算**居中内容盒**，`bindSurface` 的 `pointerdown` 改用该内容盒记录 `pointer.rect`，后续 tap / 拖动滑动全部基于内容盒归一化与旋转逆变换。
+- `.stage` 全屏样式去掉 `height: 100%`，让 `inset: 0 0 58px 0` 生效：画面完全位于导航条上方，不再被遮挡；`fitCanvasToDisplay` 读取舞台内框尺寸，画面自适应同步变小 ≈6%。
+- 点击/拖动坐标在窗口、全屏、横屏旋转、竖屏、进入全屏前已旋转、视口缩放、DPR 1.25 下均与画面内容盒精确对齐。
+
+### 3. 验证（Playwright + 无头 Chromium）
+- 抓页面发出的 `/api/tap`、`/api/swipe`：WebCodecs 与 MSE 两条路径在「窗口竖屏 / 全屏竖屏 / 全屏横屏 / 退回窗口 / 全屏内拖动 / 进入全屏前先旋转 / 视口变化」下相对坐标误差 < 0.001；全屏竖屏点击画面 95%、98.5% 底部区域能正常发出 tap（修复前命中导航条）。
+- 旋转回归套件（中途竖→横→竖、按钮三态、自检自愈）两条路径全部 PASS，无 JS 报错。
 
 ## v4.16.0：手机旋转流中途切换就地重配（不再“必须重连才生效”）
 
@@ -452,7 +467,7 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 
 > **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.16.0 APK（后连接客户端也能收到音频编码配置）。
+发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.16.1 APK（后连接客户端也能收到音频编码配置）。
 
 - 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 声音 / 文字 / 全屏）；内置品牌应用图标
 - 电脑端声音：客户端内置 AAC 解码 + SDL 低延迟音频输出，底部“声音/静音”一键切换
