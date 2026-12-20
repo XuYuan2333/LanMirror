@@ -3262,11 +3262,51 @@ function markLive() {
   }
   // Rotation is a local monitor/canvas presentation setting. It never changes
   // the phone's system orientation. Auto follows the decoded video dimensions.
+  // ------------------------------------------------------------------
+  // Orientation authority (v4.18 refactor)
+  // ------------------------------------------------------------------
+  // Single source of truth for the frame orientation:
+  //   decodedW / decodedH : real source frame size (decoder output, <video>
+  //                         metadata, or SPS-derived config as placeholder)
+  //   state.rotateMode    : 'auto' | 'land' | 'port' — PC-frame override only
+  // Everything else (state.width/height, layout-land, canvas mode, canvas
+  // fit, meta chip, pointer mapping) is DERIVED from those two inputs through
+  // the helpers below. No other code may write state.width/height while live.
   function viewAngle(w, h) {
     if (!w || !h) return 0;
     if (state.rotateMode === 'land' && h > w) return 90;
     if (state.rotateMode === 'port' && w > h) return 90;
     return 0;
+  }
+  // Display-orientation size [w, h] for a source frame of w×h.
+  function displaySize(w, h) {
+    return viewAngle(w, h) === 90 ? [h, w] : [w, h];
+  }
+  // Write the derived logical size into state (the only live-path writer).
+  // Returns true when the logical size changed.
+  function applyDisplayDims() {
+    if (!state.live || decodedW <= 0 || decodedH <= 0) return false;
+    var d = displaySize(decodedW, decodedH);
+    var changed = state.width !== d[0] || state.height !== d[1];
+    state.width = d[0];
+    state.height = d[1];
+    return changed;
+  }
+  // Single entry point for "the source frame size is now known / changed":
+  // records the size and reconciles layout, meta, canvas mode and repaint in
+  // one pass. Replaces the per-site sync blocks that used to drift apart
+  // (video resize / loadedmetadata / player-live / watchdog heal).
+  function syncFromSource(w, h, opts) {
+    if (w > 0 && h > 0) {
+      decodedW = w;
+      decodedH = h;
+    }
+    if (opts && opts.resetFit) {
+      canvasFitKey = '';
+      presentedAngle = -1;
+      lastLayoutSig = '';
+    }
+    refreshPresentation();
   }
   var canvasDrawKey = '';
   var canvasFitKey = '';
@@ -3289,13 +3329,13 @@ function markLive() {
   var stageWrapEl = null;
   var canvasPaintedKey = '';
   // Fit the display box against the final CSS layout. The canvas bitmap is
-  // always kept in the NATURAL decoded orientation; the frame orientation is a
-  // CSS transform on the canvas inside a JS-sized .canvas-wrap box:
-  //   portrait (angle 0): box = w x h, canvas CSS box = w x h, no rotation
-  //   rotated  (angle 90): box = h x w, canvas CSS box = h x w, rotate(90deg)
-  // Rotation is thus a pure style change that works even with zero new frames,
-  // zero retained frames and zero repaint (opposite of drawing the rotation
-  // into the bitmap, which made the button look dead on static screens).
+  // drawn in DISPLAY orientation (rotation baked in by drawPresented), so the
+  // canvas element and its wrapper are always upright display-orientation
+  // boxes — no CSS rotate() anywhere on the canvas:
+  //   portrait (angle 0): box = w x h, canvas CSS box = w x h
+  //   rotated  (angle 90): box = h x w, canvas CSS box = h x w
+  // A css-only fit (cssOnly=true) changes styles without reallocating the
+  // backing store, so a rotate click with no repaint source never flashes.
   // Returns: 0 = cannot fit yet, 1 = fitted and changed, 2 = unchanged.
   function fitCanvasToDisplay(sw, sh, angle, cssOnly) {
     // CSS fitting/rotation does not depend on the 2D context: keep it working
@@ -3397,8 +3437,8 @@ function markLive() {
     decodedW = sw;
     decodedH = sh;
     var angle = viewAngle(sw, sh);
-    var dw = angle === 90 ? sh : sw;
-    var dh = angle === 90 ? sw : sh;
+    var dd = displaySize(sw, sh);
+    var dw = dd[0], dh = dd[1];
     if (!canvasCtx) {
       canvasCtx = canvasEl.getContext('2d', { alpha: false, desynchronized: true });
       if (canvasCtx) {
@@ -3410,14 +3450,10 @@ function markLive() {
     // 1) Apply logical size + page layout (layout-land docks the toolbar)
     //    BEFORE measuring, so the box is fitted against the FINAL layout in a
     //    single pass.
-    var layoutChanged = false;
-    if (state.width !== dw || state.height !== dh) {
-      state.width = dw;
-      state.height = dh;
-      layoutChanged = true;
-    }
+    var layoutChanged = applyDisplayDims();
     syncLayout();
-    // 2) Fit: sets wrapper box, canvas CSS box + CSS rotation, backing size.
+    // 2) Fit: sets wrapper box, canvas CSS box and backing size (all upright,
+    //    display orientation).
     var fit = fitCanvasToDisplay(sw, sh, angle, !!cssOnly);
     var resizedByFallback = false;
     if (fit === 0) {
@@ -3541,22 +3577,18 @@ function markLive() {
       syncCanvasVisibility();
       return;
     }
+    // One reconcile pass for every path (WC / MSE, rotated / upright):
+    // logical size -> layout -> meta -> canvas mode, then repaint.
+    applyDisplayDims();
+    syncLayout();
+    updateMeta();
+    syncCanvasVisibility();
     if (state.wcActive) {
-      syncCanvasVisibility();
       // Repaint immediately from the retained last decoded frame: on a static
       // screen no new decoded frame would arrive to trigger the redraw.
       if (state.wcPlayer && state.wcPlayer.redrawLast) state.wcPlayer.redrawLast();
-      return;
-    }
-    if (viewAngle(decodedW, decodedH) !== 0) {
-      syncCanvasVisibility();
+    } else if (viewAngle(decodedW, decodedH) !== 0) {
       startMsePresentation();
-    } else {
-      state.width = decodedW;
-      state.height = decodedH;
-      syncCanvasVisibility();
-      syncLayout();
-      updateMeta();
     }
   }
   var layoutRaf = 0;
@@ -3564,11 +3596,7 @@ function markLive() {
   function syncLayout() {
     // Reconcile from the newest decoded source on every orientation transition;
     // status packets may still carry the previous size for one polling cycle.
-    if (state.live && decodedW > 0 && decodedH > 0) {
-      var angle = viewAngle(decodedW, decodedH);
-      state.width = angle === 90 ? decodedH : decodedW;
-      state.height = angle === 90 ? decodedW : decodedH;
-    }
+    applyDisplayDims();
     var fs = document.body.classList.contains('fs');
     var sig = (state.live ? 1 : 0) + '|' + state.width + '|' + state.height + '|' + (fs ? 1 : 0);
     if (sig === lastLayoutSig) return;
@@ -3636,6 +3664,27 @@ function markLive() {
       drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
     }
   }
+  // Forced synchronous repaint from the freshest available source (retained
+  // WC frame or live MSE <video>). Used by the rotate button and the watchdog
+  // heal so a static screen still switches orientation immediately.
+  // Returns true when a repaint was issued.
+  function redrawWcForce() {
+    var p = state.wcPlayer;
+    if (state.wcActive && p && !p.closed && p.lastFrame) {
+      try {
+        drawPresented(p.lastFrame, p.lastFrame.displayWidth, p.lastFrame.displayHeight, true);
+        return true;
+      } catch (err) {}
+    }
+    if (!state.wcActive && viewAngle(decodedW, decodedH) !== 0
+        && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      try {
+        drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
+        return true;
+      } catch (err2) {}
+    }
+    return false;
+  }
   if (window.ResizeObserver) { new ResizeObserver(function () { positionRails(); redrawWcIfNeeded(); }).observe(stageEl); }
   window.addEventListener('resize', function () { positionRails(); redrawWcIfNeeded(); });
 
@@ -3643,15 +3692,15 @@ function markLive() {
   // the desired frame orientation (rotate mode + decoded dimensions) with
   // what the DOM actually presents. If anything drifted — a click handler
   // raced a config change, a fit bailed out, a stream was rebuilt — it is
-  // reconciled here from scratch using CSS-only fitting (no dependence on
-  // decoded frames, retained frames or the canvas context). This is the
-  // safety net that makes "rotate does nothing until reconnect" impossible.
+  // reconciled here through the same single sync path as every other caller,
+  // then force-repainted from the freshest source. This is the safety net
+  // that makes "rotate does nothing until reconnect" impossible.
   function enforcePresentation() {
     if (!state.live || decodedW <= 0 || decodedH <= 0) return;
     if (!stage.classList.contains('has-frame')) return;
     var ang = viewAngle(decodedW, decodedH);
-    var wantW = ang === 90 ? decodedH : decodedW;
-    var wantH = ang === 90 ? decodedW : decodedH;
+    var dd = displaySize(decodedW, decodedH);
+    var wantW = dd[0], wantH = dd[1];
     var wantWc = state.wcActive || ang !== 0;
     var drift = presentedAngle !== ang || state.width !== wantW || state.height !== wantH
       || lastCanvasWcMode !== wantWc;
@@ -3659,8 +3708,8 @@ function markLive() {
       // Also verify the DOM truth (in case some code path reset styles
       // without going through the fit bookkeeping).
       var tf = canvasEl.style.transform || '';
-      // v4.17: rotation is baked into the bitmap; a leftover CSS rotate() on
-      // the canvas element is drift and must be cleared.
+      // Rotation is baked into the bitmap; a leftover CSS rotate() on the
+      // canvas element is drift and must be cleared.
       if (tf.indexOf('rotate') >= 0) drift = true;
       if (document.body.classList.contains('layout-land') !== (wantW > wantH)) drift = true;
       if (wantWc && canvasWrapEl) {
@@ -3676,23 +3725,11 @@ function markLive() {
     }
     if (!drift) return;
     try {
-      state.width = wantW;
-      state.height = wantH;
-      presentedAngle = -1;
-      canvasFitKey = '';
-      lastLayoutSig = '';
-      syncLayout();
+      syncFromSource(decodedW, decodedH, { resetFit: true });
       fitCanvasToDisplay(decodedW, decodedH, ang, true);
-      // v4.17: the bitmap carries the rotation now, so a geometry self-heal
-      // must also repaint from the freshest source with forceDraw.
-      if (state.wcActive && state.wcPlayer && !state.wcPlayer.closed && state.wcPlayer.lastFrame) {
-        try {
-          drawPresented(state.wcPlayer.lastFrame, state.wcPlayer.lastFrame.displayWidth,
-            state.wcPlayer.lastFrame.displayHeight, true);
-        } catch (errR) {}
-      } else if (!state.wcActive && ang !== 0 && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-        try { drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true); } catch (errV) {}
-      }
+      // The bitmap carries the rotation, so a geometry self-heal must also
+      // repaint from the freshest source with forceDraw.
+      redrawWcForce();
       syncCanvasVisibility();
       updateMeta();
     } catch (err) {}
@@ -3763,38 +3800,19 @@ function markLive() {
     sendControl('/api/config', { audioRoute: next });
     toast(next === 'phone' ? '声音：仅手机' : next === 'pc' ? '声音：仅电脑' : '声音：手机+电脑');
   });
-  // Rotate immediately and synchronously inside the click handler: the canvas
-  // is rotated with a CSS transform, so the switch never waits for a decoded
-  // frame, a retained frame or an animation frame. If a retained frame / live
-  // <video> is available it is repainted at the new resolution right away.
+  // Rotate immediately and synchronously inside the click handler. If a
+  // retained WC frame / live <video> is available it is repainted (rotation
+  // baked into the bitmap) at the new orientation right away. With no repaint
+  // source the box is refitted CSS-only (no backing-store reallocation, no
+  // black flash); the next frame or the watchdog repaints at full resolution.
   function applyRotateImmediate() {
     if (!state.live || decodedW <= 0 || decodedH <= 0) return;
-    var p = state.wcPlayer;
-    if (state.wcActive && p && !p.closed && p.lastFrame) {
-      try {
-        drawPresented(p.lastFrame, p.lastFrame.displayWidth, p.lastFrame.displayHeight, true);
-        return;
-      } catch (err) {}
-    }
-    if (!state.wcActive && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-      try {
-        drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
-        return;
-      } catch (err2) {}
-    }
-    // No repaint source yet (or repaint failed): rotate the existing bitmap
-    // with CSS only (no backing-store reallocation -> no black flash); the
-    // next frame or redraw refits and repaints at full resolution.
+    if (redrawWcForce()) return;
     try {
-      var ang = viewAngle(decodedW, decodedH);
-      var dw = ang === 90 ? decodedH : decodedW;
-      var dh = ang === 90 ? decodedW : decodedH;
-      var changed = state.width !== dw || state.height !== dh;
-      state.width = dw;
-      state.height = dh;
+      applyDisplayDims();
       syncLayout();
-      fitCanvasToDisplay(decodedW, decodedH, ang, true);
-      if (changed) updateMeta();
+      fitCanvasToDisplay(decodedW, decodedH, viewAngle(decodedW, decodedH), true);
+      updateMeta();
       syncCanvasVisibility();
     } catch (err3) {}
   }
@@ -4247,23 +4265,18 @@ function markLive() {
     };
 
     videoEl.addEventListener('resize', function () {
-      if (player.closed || !player.live) return;
+      if (player.closed || msePlayer !== player) return;
       var w = videoEl.videoWidth, h = videoEl.videoHeight;
-      if (w > 0 && h > 0) {
-        decodedW = w;
-        decodedH = h;
-      }
-      if (w > 0 && h > 0 && (w !== player.initW || h !== player.initH)) {
+      if (!(w > 0 && h > 0)) return;
+      if (w !== player.initW || h !== player.initH) {
         player.initW = w;
         player.initH = h;
-        refreshPresentation();
-        if (viewAngle(w, h) === 0) {
-          state.width = w;
-          state.height = h;
-        }
-        syncLayout();
         try { player.pendingInit = buildInitSegment(player.codecName, player.info, w, h); } catch (err) {}
       }
+      // Sync even before this player reports "live": during a mid-stream
+      // rebuild the FIRST resize already carries the new orientation and
+      // must not be ignored (the old player.live guard dropped it).
+      if (state.live) syncFromSource(w, h);
     });
     ms.addEventListener('sourceopen', function () {
       if (player.closed) return;
@@ -4398,48 +4411,30 @@ function markLive() {
 
     function onPlayerLive(p) {
       if (gen !== connectGeneration) return;
-      if (!settled) {
-        if (mseTimer) {
-          clearTimeout(mseTimer);
-          mseTimer = null;
-        }
-        settled = true;
-        succeeded = true;
-        state.mode = codec;
-        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      try {
+        if (!p.wc && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           decodedW = videoEl.videoWidth;
           decodedH = videoEl.videoHeight;
-          state.width = videoEl.videoWidth;
-          state.height = videoEl.videoHeight;
         }
-        stage.classList.add('video-mode');
-        markLive();
+        if (!settled) {
+          if (mseTimer) {
+            clearTimeout(mseTimer);
+            mseTimer = null;
+          }
+          settled = true;
+          succeeded = true;
+          state.mode = codec;
+          stage.classList.add('video-mode');
+          markLive();
+        } else if (decodedW > 0 && decodedH > 0) {
+          // Mid-stream player rebuild (codec config change / rotation
+          // fallback): the replacement player produced its first frame.
+          state.live = true;
+          stage.classList.add('video-mode', 'has-frame', 'is-live');
+        }
+        // Single reconcile pass: dims -> layout -> meta -> canvas -> repaint.
         refreshPresentation();
-      } else {
-        // Mid-stream player rebuild (codec config change / rotation fallback):
-        // the replacement player produced its first frame. Resync the decoded
-        // dimensions and presentation right away — the old code did nothing
-        // when settled, which left decodedW/H at 0 (stale meta, dead rotate
-        // button, MSE <video> sized by its intrinsic pixels) until a manual
-        // reconnect.
-        try {
-          if (!p.wc && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-            decodedW = videoEl.videoWidth;
-            decodedH = videoEl.videoHeight;
-          }
-          if (decodedW > 0 && decodedH > 0) {
-            state.live = true;
-            stage.classList.add('video-mode', 'has-frame', 'is-live');
-            var angL = viewAngle(decodedW, decodedH);
-            state.width = angL === 90 ? decodedH : decodedW;
-            state.height = angL === 90 ? decodedW : decodedH;
-            syncLayout();
-            updateMeta();
-            refreshPresentation();
-            syncCanvasVisibility();
-          }
-        } catch (errLive) {}
-      }
+      } catch (errLive) {}
     }
 
     function onPlayerError(err) {
@@ -5271,22 +5266,12 @@ function markLive() {
     tryPlayVideo();
     // Mid-stream MSE rebuild (rotation / encoder restart): the replacement
     // MediaSource already knows its exact (SPS-derived) display size as soon
-    // as metadata is loaded. Sync layout/meta/presentation immediately instead
-    // of waiting for the first decoded frame, so the phone frame never sits in
-    // the old orientation while the new one is spinning up.
+    // as metadata is loaded. Sync through the single orientation entry point
+    // immediately instead of waiting for the first decoded frame, so the
+    // phone frame never sits in the old orientation while the new one spins up.
     if (msePlayer && !msePlayer.wc && !msePlayer.closed && state.live
         && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-      try {
-        decodedW = videoEl.videoWidth;
-        decodedH = videoEl.videoHeight;
-        var angM = viewAngle(decodedW, decodedH);
-        state.width = angM === 90 ? decodedH : decodedW;
-        state.height = angM === 90 ? decodedW : decodedH;
-        syncLayout();
-        updateMeta();
-        refreshPresentation();
-        syncCanvasVisibility();
-      } catch (errMeta) {}
+      try { syncFromSource(videoEl.videoWidth, videoEl.videoHeight); } catch (errMeta) {}
     }
   });
   videoEl.addEventListener('error', function () {
@@ -5486,15 +5471,20 @@ function markLive() {
     }, 520);
   }
 
-  function normalizedPoint(clientX, clientY, rect) {
-    var nx = clamp01((clientX - rect.left) / rect.width);
-    var ny = clamp01((clientY - rect.top) / rect.height);
-    // The canvas may present the source rotated 90° clockwise. Convert display
-    // coordinates back to source coordinates before injecting into scrcpy.
+  // Inverse of the baked-in 90° clockwise presentation rotation: convert a
+  // normalized point in DISPLAY orientation back to SOURCE orientation before
+  // injecting into scrcpy. Single mapping shared by tap and drag paths.
+  function displayToSource(nx, ny) {
     if (viewAngle(decodedW, decodedH) === 90) {
-      return { nx: ny, ny: clamp01(1 - nx) };
+      return { nx: ny, ny: 1 - nx };
     }
     return { nx: nx, ny: ny };
+  }
+
+  function normalizedPoint(clientX, clientY, rect) {
+    return displayToSource(
+      clamp01((clientX - rect.left) / rect.width),
+      clamp01((clientY - rect.top) / rect.height));
   }
 
   // Unclamped version used while dragging: Android touch input is allowed to
@@ -5529,12 +5519,9 @@ function markLive() {
   }
 
   function rawNormalizedPoint(clientX, clientY, rect) {
-    var nx = (clientX - rect.left) / rect.width;
-    var ny = (clientY - rect.top) / rect.height;
-    if (viewAngle(decodedW, decodedH) === 90) {
-      return { nx: ny, ny: 1 - nx };
-    }
-    return { nx: nx, ny: ny };
+    return displayToSource(
+      (clientX - rect.left) / rect.width,
+      (clientY - rect.top) / rect.height);
   }
 
   function handleTouchFailure(result) {
@@ -6069,7 +6056,9 @@ function markLive() {
     canvasFitKey = '';
     fsWake();
     positionRails();
-    if (state.wcPlayer && state.wcPlayer.redrawLast) state.wcPlayer.redrawLast();
+    // Repaint both paths (WC retained frame / rotated MSE canvas) so the
+    // fullscreen box is refitted immediately, not only on the next frame.
+    redrawWcIfNeeded();
   }
 
   btnFull.addEventListener('click', toggleFullscreen);

@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.17.1 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.18.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.17.1.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.18.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.17.1（versionCode 51，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.18.0（versionCode 52，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.17.1`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.18.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,24 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.18.0：横竖屏代码整体重构（单一权威状态 + 单一同步入口）
+
+### 1. 为什么重构
+- 横竖屏相关逻辑此前散落在 10 余处（`viewAngle` / `drawPresented` / `fitCanvasToDisplay` / `refreshPresentation` / `syncLayout` / `enforcePresentation` / `applyRotateImmediate` / `<video>` `resize` / `loadedmetadata` / `onPlayerLive` / 全屏切换 / 触控映射），每处都各自重复写一遍 `state.width/height`、`decodedW/H`、canvas 样式与可见性同步。历次「横屏没反应、要重连才行、全屏点偏、内容方向反」都是某一条分支漏同步或顺序不一致导致的。
+
+### 2. 重构后的结构
+- **唯一权威状态**：源画面方向只由 `decodedW/decodedH`（解码源真实尺寸，来自 SPS/解码帧/`videoWidth×videoHeight`）与 `state.rotateMode`（电脑画框 自动/横屏/竖屏）决定；`viewAngle()` 算旋转角、`displaySize()` 算显示尺寸、`applyDisplayDims()` 是运行期**唯一**写 `state.width/height` 的地方。
+- **唯一同步入口** `syncFromSource(w, h, opts)`：所有"源尺寸已更新"的事件（MSE 首帧、`video` resize、`loadedmetadata`、WebCodecs 首帧、看门狗自愈）统一走它 → `refreshPresentation()` 一次完成 尺寸 → 布局（`layout-land`/侧栏）→ 状态栏 → canvas/视频层切换 → 重绘。
+- **唯一触控逆变换** `displayToSource()`：点击与拖动的 90° 显示→源坐标换算合并为一处。
+- **服务端补齐**：`ScrcpySession.activeDims()` 在收到 SPS 后直接信任 SPS 尺寸（不再用会滞后的显示尺寸估算回写 `videoW/H`），触控消息里的 `screenSize` 与 scrcpy-server 编码器 `videoSize` 严格一致，旋转瞬间的点击不会再被 `PositionMapper` 静默丢弃。
+- **顺带修掉的两处漏同步**：MSE 重建期间 `<video>` 的首个 `resize`（新方向）不再因 `!player.live` 被忽略；全屏切换统一走重绘入口（极速路径保留帧 + 兼容路径旋转画布）。
+- 去掉冗余的 CSS 旋转注释/死变量；旋转点击仍走同步重绘（静止画面不等下一帧），无重绘源时退化为仅改样式不重分配位图。
+
+### 3. 验证（Playwright + 无头 Chromium + JVM 服务端夹具）
+- 兼容(MSE) 与极速(WebCodecs) 两条路径：连接 → 流中途竖→横→竖 → 旋转按钮 自动/横屏/竖屏 三态 → 全屏进出，状态栏尺寸、画布比例、画面填充率（fill=1）全部正确，无 JS 报错。
+- 坐标映射：窗口/旋转画布/全屏旋转/自动横屏 letterbox 下抓 `/api/tap`、`/api/touch`，相对坐标误差 < 0.001。
+- 故意错配夹具（config 宽高方向与 SPS/画面相反）：页面仍自动按 SPS 尺寸呈现，方向与画面一致。
 
 ## v4.17.1：修复横竖屏后「外框方向对、里面画面方向反 / 触控失灵」
 

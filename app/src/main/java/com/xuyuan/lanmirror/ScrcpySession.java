@@ -100,6 +100,9 @@ final class ScrcpySession {
     private Thread videoThread;
     private volatile int videoW;
     private volatile int videoH;
+    /** True once a config packet's SPS gave us the encoder's exact output
+     *  size; from then on videoW/videoH outrank the display-size estimate. */
+    private volatile boolean videoDimsAuthoritative = false;
     private volatile String activeCodec = "";
     private final StringBuilder shellLog = new StringBuilder();
     private volatile boolean fatalSent = false;
@@ -599,6 +602,7 @@ final class ScrcpySession {
                         outH = spsDims[1];
                         videoW = outW;
                         videoH = outH;
+                        videoDimsAuthoritative = true;
                     } else if (dimensionProvider != null) {
                         int[] dims = dimensionProvider.currentDims();
                         if (dims != null && dims.length == 2 && dims[0] > 1 && dims[1] > 1) {
@@ -606,6 +610,7 @@ final class ScrcpySession {
                             outH = dims[1];
                             videoW = outW;
                             videoH = outH;
+                            videoDimsAuthoritative = false;
                         }
                     }
                     listener.onConfig(codecName, outW, outH, csd);
@@ -641,14 +646,20 @@ final class ScrcpySession {
     }
 
     /** Capture size in current display orientation (scrcpy restarts the encoder
-     *  on rotation without rewriting the one-time 12-byte header). */
+     *  on rotation without rewriting the one-time 12-byte header).
+     *  The SPS of the latest config packet is the single source of truth once a
+     *  config has arrived: scrcpy-server's PositionMapper silently DROPS any
+     *  touch whose screenSize differs from the encoder's current videoSize, so
+     *  injecting events with our own (possibly lagging) display estimate is
+     *  what made taps look "unrecognized" right after a rotation. */
     private int[] activeDims() {
+        if (videoDimsAuthoritative) {
+            return new int[]{videoW, videoH};
+        }
         if (dimensionProvider != null) {
             try {
                 int[] d = dimensionProvider.currentDims();
                 if (d != null && d.length == 2 && d[0] > 1 && d[1] > 1) {
-                    videoW = d[0];
-                    videoH = d[1];
                     return d;
                 }
             } catch (Throwable ignored) {
