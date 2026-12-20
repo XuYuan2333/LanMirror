@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.14.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.15.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.14.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.15.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.14.0（versionCode 46，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.15.0（versionCode 47，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.14.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.15.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,23 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.15.0：画幅横竖屏切换改用 CSS 合成器旋转（彻底不依赖重绘，点击即生效）
+
+### 1. 为什么之前会“点了没反应”
+- v4.14 及以前把“旋转”画进 canvas 位图：点一下按钮后必须**等一帧解码输出**（或依赖缓存的 `lastFrame` + rAF 重绘）才会看到横屏。手机画面静止、`frame.clone()` 失败、主线程被视频解码/绘制占满、rAF 被推迟时，表现就是“点了没反应 / 慢半拍”。
+- 业界同类网页投屏（ws-scrcpy、escrcpy 网页端、Moonlight Web、WebRTC 类方案）的通行做法：**画面表层永远按自然方向渲染，方向切换交给 CSS `transform: rotate(90deg)`**（合成器线程 GPU 完成，代价接近 0），外层用 JS 设好横/竖画框尺寸。浏览器的合成器不依赖解码帧、不依赖主线程重绘，所以不存在“没反应”。
+
+### 2. 本次重构
+- **canvas 位图永远按解码自然方向绘制**（不再在 `drawImage` 前旋转坐标系，也不把旋转写进像素）。
+- 新增 `.canvas-wrap` 画框容器：JS 按“横屏/竖屏显示盒”设置外层宽高；canvas 绝对定位居中、CSS `transform: rotate(90deg)` 完成旋转，纵向/横向自动铺满同一画框。位图分辨率按未旋转尺寸 × DPR（上限 1.3MP）分配，旋转 90° 后像素数不变，仍保持清晰。
+- **点击按钮在事件处理函数里同步完成旋转**：`applyRotateImmediate()` 直接更新画框尺寸、CSS 旋转、`layout-land`、状态栏；有保留帧/实时 `<video>` 时同步按新分辨率重绘一次；即使没有任何可重绘的帧，CSS 旋转也照样立即生效（不会黑屏，因为不重分配位图）。
+- 指针/触摸映射不受影响：canvas 经 CSS 旋转后 `getBoundingClientRect()` 返回的就是旋转后的显示盒，坐标归一化结果与旧版画进位图的旋转完全一致。
+- 保留 v4.14 的解析式适配、单次位图分配、幂等重绘、MSE 兼容路径缩放重绘。
+
+### 3. 验证（Playwright + 无头 Chromium）
+- 点击后**同一同步快照**即满足：`canvas` 显示盒 1170×540（或按窗口适配）、`transform` 含 `rotate(90deg)`、`layout-land` 已切换、状态栏为横屏尺寸；竖屏/自动同理。
+- WebCodecs（竖屏流、横屏流）与 MSE 兼容回退两条路径，实时/暂停推流/快速连点/全屏内旋转/全屏进出/窗口缩放全部通过，画面像素非空、比例正确、无重复分配、无 JS 报错。
 
 ## v4.14.0：网页端画幅横竖屏切换优化（不卡顿、不失效）
 
@@ -416,7 +433,7 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 
 > **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.14.0 APK（后连接客户端也能收到音频编码配置）。
+发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.15.0 APK（后连接客户端也能收到音频编码配置）。
 
 - 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 声音 / 文字 / 全屏）；内置品牌应用图标
 - 电脑端声音：客户端内置 AAC 解码 + SDL 低延迟音频输出，底部“声音/静音”一键切换

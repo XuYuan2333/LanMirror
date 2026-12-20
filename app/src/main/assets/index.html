@@ -1106,6 +1106,48 @@
     -webkit-backdrop-filter: none;
     background: rgba(8, 12, 18, .82);
   }
+
+  /* ===== v4.15 CSS-rotated canvas presentation =====
+     The canvas bitmap is always drawn in the decoded orientation; the frame
+     orientation (portrait / landscape) is applied with a compositor CSS
+     transform inside a JS-sized box. Rotation therefore never depends on a
+     decoded frame arriving, on frame.clone(), or on repainting: it is an
+     instant style change even on a completely static phone screen. */
+  .canvas-wrap {
+    display: none;
+    position: relative;
+    flex: none;
+    overflow: hidden;
+    border-radius: 24px;
+    background: #02050b;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+  }
+  .stage.wc-mode .canvas-wrap { display: block; }
+  .stage.has-frame .canvas-wrap { opacity: 1; }
+  .stage.wc-mode .canvas-wrap { transition: none; }
+  .stage:not(.has-frame) .canvas-wrap { width: 100%; height: 100%; }
+  body.fs .canvas-wrap { border-radius: 0; }
+  #stage .canvas-wrap > #screenCanvas {
+    display: block;
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: auto;
+    height: auto;
+    min-width: 0;
+    min-height: 0;
+    max-width: none;
+    max-height: none;
+    border-radius: 0;
+    background: #02050b;
+    opacity: 1;
+    transition: none;
+    transform-origin: 50% 50%;
+    transform: translate(-50%, -50%);
+    will-change: transform;
+  }
+  .stage:not(.has-frame) .canvas-wrap > #screenCanvas { width: 100%; height: 100%; transform: none; left: 0; top: 0; }
 </style>
 </head>
 <body data-cursor="dot">
@@ -1136,7 +1178,7 @@
       <div class="stage" id="stage">
         <img id="screen" alt="手机实时画面" draggable="false">
         <video id="screenVideo" playsinline muted autoplay disablepictureinpicture aria-label="手机实时画面"></video>
-        <canvas id="screenCanvas" aria-label="手机实时画面"></canvas>
+        <div class="canvas-wrap" id="canvasWrap"><canvas id="screenCanvas" aria-label="手机实时画面"></canvas></div>
         <div class="ripple-layer" id="rippleLayer" aria-hidden="true"></div>
         <div class="overlay" id="overlay">
           <div class="spinner" aria-hidden="true"></div>
@@ -1334,6 +1376,7 @@
   var screenEl = $('screen');
   var videoEl = $('screenVideo');
   var canvasEl = $('screenCanvas');
+  var canvasWrapEl = $('canvasWrap');
   var canvasCtx = null;
   var decodedW = 0, decodedH = 0;
   var msePresentRaf = 0;
@@ -2167,6 +2210,11 @@ function markLive() {
     hevcWarmupFrames = 0;
     canvasEl.style.width = '';
     canvasEl.style.height = '';
+    canvasEl.style.transform = '';
+    if (canvasWrapEl) {
+      canvasWrapEl.style.width = '';
+      canvasWrapEl.style.height = '';
+    }
     if (canvasCtx) {
       try {
         canvasCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -3070,12 +3118,16 @@ function markLive() {
   // full 1080×2376 canvas and keeps the low-latency canvas path eligible.
   var stageWrapEl = null;
   var canvasPaintedKey = '';
-  // Fit the canvas against the final CSS layout WITHOUT resizing the backing
-  // store to the decoded size for measuring (the old code did width=logicW /
-  // height=logicH -> getBoundingClientRect, then resized again to the display
-  // box: 4 full reallocations + 2 full repaints per orientation switch).
-  // Returns: 0 = cannot fit yet, 1 = fitted and box changed, 2 = unchanged.
-  function fitCanvasToDisplay(logicW, logicH) {
+  // Fit the display box against the final CSS layout. The canvas bitmap is
+  // always kept in the NATURAL decoded orientation; the frame orientation is a
+  // CSS transform on the canvas inside a JS-sized .canvas-wrap box:
+  //   portrait (angle 0): box = w x h, canvas CSS box = w x h, no rotation
+  //   rotated  (angle 90): box = h x w, canvas CSS box = h x w, rotate(90deg)
+  // Rotation is thus a pure style change that works even with zero new frames,
+  // zero retained frames and zero repaint (opposite of drawing the rotation
+  // into the bitmap, which made the button look dead on static screens).
+  // Returns: 0 = cannot fit yet, 1 = fitted and changed, 2 = unchanged.
+  function fitCanvasToDisplay(sw, sh, angle, cssOnly) {
     if (!canvasCtx || !state.live || !stage.classList.contains('has-frame')) return 0;
     var fs = document.body.classList.contains('fs');
     var landCls = document.body.classList.contains('layout-land') ? 1 : 0;
@@ -3083,7 +3135,7 @@ function markLive() {
     if (!isFinite(dpr) || dpr < 1) dpr = 1;
     if (dpr > 1.5) dpr = 1.5;
     var vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
-    var quick = logicW + 'x' + logicH + '|' + (fs ? 1 : 0) + '|' + landCls + '|'
+    var quick = sw + 'x' + sh + '|' + angle + '|' + (fs ? 1 : 0) + '|' + landCls + '|'
       + vw + 'x' + vh + '|' + dpr.toFixed(2);
     if (quick === canvasFitKey && canvasEl.width > 1 && canvasEl.height > 1) return 2;
     var availW = 0, availH = 0;
@@ -3101,26 +3153,20 @@ function markLive() {
           if (nr.height > 0) availH -= nr.height + 8; // 8px flex gap in .stage-wrap
         }
       }
-      // Resolved CSS max-width / max-height (px only; % / none are ignored).
-      var cs = window.getComputedStyle(canvasEl);
-      var mw = cs.maxWidth, mh = cs.maxHeight;
-      if (mw && mw.length > 2 && mw.slice(-2) === 'px') {
-        var pmw = parseFloat(mw);
-        if (isFinite(pmw) && pmw > 1) availW = Math.min(availW, pmw);
-      }
-      if (mh && mh.length > 2 && mh.slice(-2) === 'px') {
-        var pmh = parseFloat(mh);
-        if (isFinite(pmh) && pmh > 1) availH = Math.min(availH, pmh);
-      }
     }
     if (!(availW >= 4) || !(availH >= 4)) return 0;
-    var sc = Math.min(availW / logicW, availH / logicH);
+    var dw = angle === 90 ? sh : sw;
+    var dh = angle === 90 ? sw : sh;
+    var sc = Math.min(availW / dw, availH / dh);
     if (!fs && sc > 1) sc = 1; // never upscale beyond the decoded size in the page layout
     if (!isFinite(sc) || sc <= 0) return 0;
-    var cssW = Math.min(availW, logicW * sc);
-    var cssH = Math.min(availH, logicH * sc);
+    var boxW = Math.min(availW, dw * sc);
+    var boxH = Math.min(availH, dh * sc);
+    // Unrotated canvas CSS box (before the CSS rotation).
+    var cssW = angle === 90 ? boxH : boxW;
+    var cssH = angle === 90 ? boxW : boxH;
     var key = quick + '|' + Math.round(availW) + 'x' + Math.round(availH)
-      + '|' + cssW.toFixed(2) + 'x' + cssH.toFixed(2);
+      + '|' + boxW.toFixed(2) + 'x' + boxH.toFixed(2);
     if (key === canvasFitKey && canvasEl.width > 1 && canvasEl.height > 1) return 2;
     var bw = Math.max(2, Math.round(cssW * dpr));
     var bh = Math.max(2, Math.round(cssH * dpr));
@@ -3133,34 +3179,44 @@ function markLive() {
       bw = Math.max(2, Math.round(bw * k));
       bh = Math.max(2, Math.round(bh * k));
     }
-    var cssChanged = canvasEl.style.width !== cssW + 'px' || canvasEl.style.height !== cssH + 'px';
-    if (cssChanged) {
-      canvasEl.style.width = cssW + 'px';
-      canvasEl.style.height = cssH + 'px';
+    var changed = false;
+    var wBoxCss = boxW.toFixed(2) + 'px', hBoxCss = boxH.toFixed(2) + 'px';
+    if (canvasWrapEl) {
+      if (canvasWrapEl.style.width !== wBoxCss) { canvasWrapEl.style.width = wBoxCss; changed = true; }
+      if (canvasWrapEl.style.height !== hBoxCss) { canvasWrapEl.style.height = hBoxCss; changed = true; }
     }
-    var backingChanged = canvasEl.width !== bw || canvasEl.height !== bh;
-    if (backingChanged) {
+    var wCss = cssW.toFixed(2) + 'px', hCss = cssH.toFixed(2) + 'px';
+    if (canvasEl.style.width !== wCss) { canvasEl.style.width = wCss; changed = true; }
+    if (canvasEl.style.height !== hCss) { canvasEl.style.height = hCss; changed = true; }
+    var tf = 'translate(-50%, -50%)' + (angle === 90 ? ' rotate(90deg)' : '');
+    if (canvasEl.style.transform !== tf) { canvasEl.style.transform = tf; changed = true; }
+    var backingChanged = false;
+    if (!cssOnly && (canvasEl.width !== bw || canvasEl.height !== bh)) {
       // Assigning width/height reallocates and clears the backing store.
       canvasEl.width = bw;
       canvasEl.height = bh;
+      backingChanged = true;
+      changed = true;
     }
     canvasCtx.imageSmoothingEnabled = true;
     canvasCtx.imageSmoothingQuality = 'low';
     canvasFitKey = key;
-    if (!backingChanged && !cssChanged) return 2;
-    // Backing store was reallocated: context transform/composite state reset.
-    canvasCompositeMode = '';
-    canvasDrawKey = '';
-    canvasPaintedKey = '';
+    if (!changed) return 2;
+    if (backingChanged) {
+      // Backing store was reallocated: context transform/composite state reset.
+      canvasCompositeMode = '';
+      canvasDrawKey = '';
+      canvasPaintedKey = '';
+    }
     return 1;
   }
-  function drawPresented(source, sw, sh, forceDraw) {
+  function drawPresented(source, sw, sh, forceDraw, cssOnly) {
     if (!source || sw <= 0 || sh <= 0) return;
     decodedW = sw;
     decodedH = sh;
     var angle = viewAngle(sw, sh);
-    var w = angle === 90 ? sh : sw;
-    var h = angle === 90 ? sw : sh;
+    var dw = angle === 90 ? sh : sw;
+    var dh = angle === 90 ? sw : sh;
     if (!canvasCtx) {
       canvasCtx = canvasEl.getContext('2d', { alpha: false, desynchronized: true });
       if (canvasCtx) {
@@ -3170,25 +3226,32 @@ function markLive() {
     }
     if (!canvasCtx) return;
     // 1) Apply logical size + page layout (layout-land docks the toolbar)
-    //    BEFORE measuring, so the canvas is fitted against the FINAL layout in
-    //    a single pass (the old order fitted against the stale layout once,
-    //    then ResizeObserver triggered a second full fit + repaint).
+    //    BEFORE measuring, so the box is fitted against the FINAL layout in a
+    //    single pass.
     var layoutChanged = false;
-    if (state.width !== w || state.height !== h) {
-      state.width = w;
-      state.height = h;
+    if (state.width !== dw || state.height !== dh) {
+      state.width = dw;
+      state.height = dh;
       layoutChanged = true;
     }
     syncLayout();
-    // 2) Fit (at most one backing-store reallocation).
-    var fit = fitCanvasToDisplay(w, h);
+    // 2) Fit: sets wrapper box, canvas CSS box + CSS rotation, backing size.
+    var fit = fitCanvasToDisplay(sw, sh, angle, !!cssOnly);
     var resizedByFallback = false;
     if (fit === 0) {
       // First frame (before is-live layout) or hidden canvas: fall back to the
       // decoded dimensions; once live the next frame switches to display size.
-      if (canvasEl.width !== w || canvasEl.height !== h) {
-        canvasEl.width = w;
-        canvasEl.height = h;
+      if (canvasWrapEl) {
+        canvasWrapEl.style.width = dw + 'px';
+        canvasWrapEl.style.height = dh + 'px';
+      }
+      if (canvasEl.style.width !== sw + 'px') canvasEl.style.width = sw + 'px';
+      if (canvasEl.style.height !== sh + 'px') canvasEl.style.height = sh + 'px';
+      var tf0 = 'translate(-50%, -50%)' + (angle === 90 ? ' rotate(90deg)' : '');
+      if (canvasEl.style.transform !== tf0) canvasEl.style.transform = tf0;
+      if (canvasEl.width !== sw || canvasEl.height !== sh) {
+        canvasEl.width = sw;
+        canvasEl.height = sh;
         canvasCtx.imageSmoothingEnabled = true;
         canvasCtx.imageSmoothingQuality = 'low';
         canvasCompositeMode = '';
@@ -3197,15 +3260,12 @@ function markLive() {
         resizedByFallback = true;
       }
     }
+    // 3) Draw the bitmap UNROTATED (natural orientation). Rotation is CSS.
     var bw = canvasEl.width, bh = canvasEl.height;
-    var key = bw + 'x' + bh + '|' + angle + '|' + sw + 'x' + sh + '|' + w + 'x' + h;
+    var key = bw + 'x' + bh + '|' + sw + 'x' + sh;
     var transformChanged = key !== canvasDrawKey;
     if (transformChanged) {
-      canvasCtx.setTransform(bw / w, 0, 0, bh / h, 0, 0);
-      if (angle === 90) {
-        canvasCtx.translate(w, 0);
-        canvasCtx.rotate(Math.PI / 2);
-      }
+      canvasCtx.setTransform(bw / sw, 0, 0, bh / sh, 0, 0);
       canvasDrawKey = key;
     }
     var wantComp = hevcNv12Fix ? 'copy' : 'source-over';
@@ -3218,7 +3278,7 @@ function markLive() {
     // forceDraw=true for freshly decoded frames / MSE frames; false for
     // idempotent redraws (ResizeObserver noise), which then skip the expensive
     // full-canvas drawImage when nothing actually changed.
-    if (forceDraw || resizedByFallback || fit === 1 || transformChanged || compChanged || paintKey !== canvasPaintedKey) {
+    if (forceDraw || resizedByFallback || transformChanged || compChanged || paintKey !== canvasPaintedKey) {
       canvasCtx.drawImage(source, 0, 0, sw, sh);
       canvasPaintedKey = paintKey;
       if (hevcNv12Fix && hevcWarmupFrames > 0) {
@@ -3432,12 +3492,48 @@ function markLive() {
     sendControl('/api/config', { audioRoute: next });
     toast(next === 'phone' ? '声音：仅手机' : next === 'pc' ? '声音：仅电脑' : '声音：手机+电脑');
   });
+  // Rotate immediately and synchronously inside the click handler: the canvas
+  // is rotated with a CSS transform, so the switch never waits for a decoded
+  // frame, a retained frame or an animation frame. If a retained frame / live
+  // <video> is available it is repainted at the new resolution right away.
+  function applyRotateImmediate() {
+    if (!state.live || decodedW <= 0 || decodedH <= 0) return;
+    var p = state.wcPlayer;
+    if (state.wcActive && p && !p.closed && p.lastFrame) {
+      try {
+        drawPresented(p.lastFrame, p.lastFrame.displayWidth, p.lastFrame.displayHeight, true);
+        return;
+      } catch (err) {}
+    }
+    if (!state.wcActive && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      try {
+        drawPresented(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
+        return;
+      } catch (err2) {}
+    }
+    // No repaint source yet (or repaint failed): rotate the existing bitmap
+    // with CSS only (no backing-store reallocation -> no black flash); the
+    // next frame or redraw refits and repaints at full resolution.
+    try {
+      var ang = viewAngle(decodedW, decodedH);
+      var dw = ang === 90 ? decodedH : decodedW;
+      var dh = ang === 90 ? decodedW : decodedH;
+      var changed = state.width !== dw || state.height !== dh;
+      state.width = dw;
+      state.height = dh;
+      syncLayout();
+      fitCanvasToDisplay(decodedW, decodedH, ang, true);
+      if (changed) updateMeta();
+      syncCanvasVisibility();
+    } catch (err3) {}
+  }
   var btnRotate = $('btnRotate');
   if (btnRotate) btnRotate.addEventListener('click', function () {
     if (!requireLive()) return;
     var next = state.rotateMode === 'auto' ? 'land' : state.rotateMode === 'land' ? 'port' : 'auto';
     state.rotateMode = next;
     syncRotateUi();
+    try { applyRotateImmediate(); } catch (err) {}
     refreshPresentation();
     toast(next === 'land' ? '电脑画框：横屏' : next === 'port' ? '电脑画框：竖屏' : '电脑画框：跟随手机');
   });
