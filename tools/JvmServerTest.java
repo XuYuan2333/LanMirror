@@ -421,6 +421,29 @@ public final class JvmServerTest {
             case "/__ws_hevc_reject":
                 rejectHevc = body.contains("\"reject\"") && body.contains("true");
                 return "{\"ok\":true}";
+            case "/__rotate_stream":
+                // Emulates a mid-session phone rotation: scrcpy-server restarts
+                // its encoder and the server broadcasts a fresh config (new
+                // dimensions + codec config) on the existing WebSocket.
+                if (wsEnabled && wsHasSecond && wsConfig2 != null && !wsPayloads2.isEmpty()) {
+                    boolean toSecond = (activeWsPayloads != wsPayloads2);
+                    String nextConfig = toSecond ? wsConfig2 : wsConfigJson;
+                    List<byte[]> nextPayloads = toSecond ? wsPayloads2 : wsPayloads;
+                    List<Boolean> nextKeys = toSecond ? wsKeys2 : wsKeys;
+                    boolean notify = server.getWebSocketCount() > 0;
+                    wsActive = false;
+                    activeWsConfig = nextConfig;
+                    activeWsPayloads = nextPayloads;
+                    activeWsKeys = nextKeys;
+                    wsIndex = 0;
+                    wsLastSentMs = 0;
+                    if (notify) {
+                        server.broadcastWebSocketText(nextConfig);
+                        wsActive = true;
+                    }
+                    return "{\"ok\":true,\"to\":\"" + (toSecond ? "land" : "port") + "\"}";
+                }
+                return "{\"ok\":false}";
             case "/__audio_gap": {
                 long ms = 1000L;
                 try {
@@ -555,25 +578,6 @@ public final class JvmServerTest {
                 fps = newFps;
                 bitrateMode = newMode;
                 manualBitrateKbps = newManual;
-                if (wsEnabled && wsHasSecond) {
-                    boolean useSecond = "1080".equals(newRes);
-                    String nextConfig = useSecond ? wsConfig2 : wsConfigJson;
-                    List<byte[]> nextPayloads = useSecond ? wsPayloads2 : wsPayloads;
-                    List<Boolean> nextKeys = useSecond ? wsKeys2 : wsKeys;
-                    if (nextConfig != null && !nextPayloads.isEmpty()) {
-                        boolean notify = server.getWebSocketCount() > 0;
-                        wsActive = false;
-                        activeWsConfig = nextConfig;
-                        activeWsPayloads = nextPayloads;
-                        activeWsKeys = nextKeys;
-                        wsIndex = 0;
-                        wsLastSentMs = 0;
-                        if (notify) {
-                            server.broadcastWebSocketText(nextConfig);
-                            wsActive = true;
-                        }
-                    }
-                }
                 int[] d = dimsFor(newRes);
                 int target = targetKbps(d[0], d[1], newFps, newMode, newManual);
                 synchronized (LOCK) {

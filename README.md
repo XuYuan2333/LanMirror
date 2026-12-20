@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.15.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.16.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.15.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.16.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.15.0（versionCode 47，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.16.0（versionCode 48，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.15.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.16.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,25 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.16.0：手机旋转流中途切换就地重配（不再“必须重连才生效”）
+
+### 1. 根因（已在本地复现）
+- 手机横过来看横屏视频时，scrcpy-server 会重启编码器，服务器在**同一条 WebSocket 上**广播新的 config（新分辨率 + 新 SPS/PPS）。
+- 旧逻辑收到新 config 会**销毁播放器并异步重建**：重建期间到达的二进制帧（包括紧跟 config 的那一个关键帧 IDR）全部被丢弃；重建完成后，`onPlayerLive` 在已连接状态下（settled=true）**什么都不做**——MSE 回退路径下 `decodedW/decodedH` 一直是 0，状态栏/画框停在旧方向，旋转按钮也按旧尺寸算不动，表现就是“横屏没反应、每次都得手动点重连”。
+- 另外，重复到达的同参数 config 会在 WebCodecs 播放器上触发 `player.muxer.fps` 空指针（WebCodecs 播放器没有 muxer）。
+- 点击旋转本身在 v4.15 已同步生效，但没有任何自检：一旦样式被别的路径重置或某次更新被绕过，只能等下一帧或重连。
+
+### 2. 本次修复
+- **WebCodecs 就地重配**：中途收到新 config 时不再销毁播放器——同一个 `VideoDecoder` 执行 `reset()` + `configure(新 codecString)`，更新 csd/sig，并把新 SPS/PPS 注入紧随其后、携带新分辨率的关键帧。旋转后的首个 IDR 不再丢，无黑帧、无“兼容”回退闪烁、不中断音频。
+- **重建兜底路径补全**：异步创建播放器期间到达的二进制包先缓存（最多 90 帧），播放器就绪后按序回放；重建播放器首次出帧时（settled 状态）重新同步解码尺寸、`layout-land`、meta 与呈现；如果解码器拒绝新配置，自动走一次完整重连（等同“重连”按钮，但自动完成，无需手动）。
+- **150 ms 呈现自检**：持续比对“期望方向（rotateMode + 解码尺寸）”与 DOM 实际状态（canvas transform、画框比例、`layout-land`、`wc-mode`）；任何漂移都会用纯 CSS 重适配自愈，不依赖解码帧、保留帧或 2D 上下文，从机制上杜绝“点了没反应直到重连”。
+- `fitCanvasToDisplay` 与 2D 上下文解耦；`tools/JvmServerTest.java` 新增 `/__rotate_stream` 钩子模拟手机旋转重启编码器（同连接中途广播新 config）。
+
+### 3. 验证（Playwright + 无头 Chromium）
+- 同连接中途 竖屏 540×1170 → 横屏 1170×540 → 竖屏：WebCodecs 路径 150–400 ms 内切好、全程保持“极速”不闪退“兼容”；MSE 回退路径同样正确切换并刷新 meta。
+- 中间插入静态推流（1.2 s 无帧）再切回竖屏：恢复出帧后自动变回 540×1170。
+- 按钮循环（自动/横屏/竖屏）、全屏内旋转与退出、窗口缩放、人为破坏 DOM 样式后 600 ms 内自愈、无 JS 报错。
 
 ## v4.15.0：画幅横竖屏切换改用 CSS 合成器旋转（彻底不依赖重绘，点击即生效）
 
@@ -433,7 +452,7 @@ MoonlightWeb 默认**硬解优先**：先用 `VideoDecoder.isConfigSupported({..
 
 > **客户端延迟与稳定度更高，电脑上有条件时优先使用客户端体验更好。** 浏览器入口保持不变，仅在需要零安装/临时控制时使用即可。
 
-发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.15.0 APK（后连接客户端也能收到音频编码配置）。
+发布包：`dist/LanMirrorClient-v1.2.0-win64.zip`（GitHub Releases 同步提供，自包含无需安装 .NET）。解压后运行 `LanMirrorClient.exe`，输入手机页面显示的地址（如 `192.168.1.23:8080`）即可连接；手机端使用 v4.16.0 APK（后连接客户端也能收到音频编码配置）。
 
 - 全新深色极简界面：顶部品牌 + 状态胶囊 + 地址框 + 编码选择 + 连接按钮；中间圆角投屏画框；底部矢量图标 Dock（返回 / 主页 / 任务 / 熄屏 / 声音 / 文字 / 全屏）；内置品牌应用图标
 - 电脑端声音：客户端内置 AAC 解码 + SDL 低延迟音频输出，底部“声音/静音”一键切换
