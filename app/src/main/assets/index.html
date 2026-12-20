@@ -1808,13 +1808,11 @@ function markLive() {
   // connection path instead. The phone keeps its scrcpy session running, so a
   // reconnect only re-sends the cached new config and forces a keyframe; the
   // page then builds a brand-new player / init segment / layout for the new
-  // orientation, which leaves no half-switched state behind. A short cooldown
-  // swallows the burst of config packets a rotation animation can emit.
-  var lastRotationReconnectAt = -1e9;
+  // orientation, which leaves no half-switched state behind.
+  // Called only after the ratio-stability gate (ORIENT_STABLE_FRAMES frames)
+  // has confirmed the flip.
   function reconnectForRotation() {
-    var now = performance.now();
-    if (now - lastRotationReconnectAt < 900) return;
-    lastRotationReconnectAt = now;
+    clearOrientationPending();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -2390,6 +2388,7 @@ function markLive() {
     state.recvToDrawMs = 0;
     decodedW = 0;
     decodedH = 0;
+    clearOrientationPending();
     canvasDrawKey = '';
     canvasPaintedKey = '';
     canvasFitKey = '';
@@ -3304,17 +3303,21 @@ function markLive() {
   function displaySize(w, h) {
     return viewAngle(w, h) === 90 ? [h, w] : [w, h];
   }
-  // True when the incoming source size w×h has the opposite orientation
-  // (portrait ↔ landscape) of the frame currently being presented.
-  function isOrientationFlip(w, h) {
-    var pw = decodedW, ph = decodedH;
-    if (!(pw > 16 && ph > 16) && videoEl.videoWidth > 16 && videoEl.videoHeight > 16) {
-      pw = videoEl.videoWidth;
-      ph = videoEl.videoHeight;
-    }
-    if (!(pw > 16 && ph > 16) || !(w > 16 && h > 16)) return false;
-    if (pw === ph || w === h) return false;
-    return (pw > ph) !== (w > h);
+  // Source-frame orientation, decided ONLY by the frame's width/height ratio:
+  //   w > h → 'land' (横屏)   h > w → 'port' (竖屏)   square/unknown → ''
+  function orientationOf(w, h) {
+    if (!(w > 16 && h > 16) || w === h) return '';
+    return w > h ? 'land' : 'port';
+  }
+  // A ratio flip only takes effect after this many consecutive video frames
+  // confirm the new orientation (≈5 frames; user asked for "五帧左右", not
+  // instant precision). Until then the old picture stays on screen.
+  var ORIENT_STABLE_FRAMES = 5;
+  var orientPending = '';        // candidate orientation ('land' | 'port')
+  var orientPendingFrames = 0;   // consecutive video frames seen in that ratio
+  function clearOrientationPending() {
+    orientPending = '';
+    orientPendingFrames = 0;
   }
   // Write the derived logical size into state (the only live-path writer).
   // Returns true when the logical size changed.
@@ -4536,17 +4539,29 @@ function markLive() {
         }
       } catch (errDims) {}
       var sig = [msg.codec || codec, msg.width, msg.height, msg.csd0 || '', msg.csd1 || ''].join('|');
+      // v4.19.0: orientation is decided ONLY by the source frame ratio
+      // (w > h → landscape, h > w → portrait). A ratio flip is not acted on
+      // immediately: hold the current picture, count the following video
+      // frames (see ws.onmessage), and only after ORIENT_STABLE_FRAMES (≈5)
+      // consecutive frames in the new ratio run a clean reconnect. If a later
+      // config brings the old ratio back before confirmation, the candidate is
+      // dropped and nothing happens.
+      if (state.live) {
+        var curO = orientationOf(decodedW, decodedH);
+        var nextO = orientationOf(msg.width, msg.height);
+        if (curO && nextO) {
+          if (nextO !== curO) {
+            if (orientPending !== nextO) {
+              orientPending = nextO;
+              orientPendingFrames = 0;
+            }
+            return; // hold the old picture; video packets are counted later
+          }
+          if (orientPending) clearOrientationPending(); // back to old ratio
+        }
+      }
       if (player && sig === player.sig) {
         if (msg.fps && player.muxer) player.muxer.fps = msg.fps;
-        return;
-      }
-      // v4.18.1: orientation flip (phone rotated between portrait and
-      // landscape) → do not hot-switch anything: run a clean reconnect. This
-      // is the same code path as the first connection, which is the one that
-      // has always worked; the server keeps its scrcpy session and simply
-      // resends the cached new config + a forced keyframe.
-      if (state.live && isOrientationFlip(msg.width, msg.height)) {
-        reconnectForRotation();
         return;
       }
       // Same-orientation config change (e.g. resolution/fps switch) still
@@ -4703,6 +4718,18 @@ function markLive() {
       var b0 = 0;
       try { b0 = new Uint8Array(event.data)[0]; } catch (err) {}
       if (b0 & 2) { enqueueAudioPacket(event.data); return; }
+      // v4.19.0 ratio-stability gate: while a flipped orientation is pending,
+      // each incoming video frame (one packet = one encoded frame, sized by the
+      // latest config's SPS) counts toward confirmation. Packets are held back
+      // and the old picture stays on screen; after ORIENT_STABLE_FRAMES
+      // consecutive frames the flip takes effect via a clean reconnect.
+      if (orientPending) {
+        orientPendingFrames++;
+        if (orientPendingFrames >= ORIENT_STABLE_FRAMES) {
+          try { reconnectForRotation(); } catch (errRot) {}
+        }
+        return;
+      }
       if (player) {
         player.enqueuePacket(event.data, performance.now());
       } else if (gotConfig) {

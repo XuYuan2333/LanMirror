@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.18.1 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.19.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.18.1.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.19.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.18.1（versionCode 53，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.19.0（versionCode 54，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.18.1`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.19.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,19 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.19.0：按画幅比例判方向（w>h 横屏 / h>w 竖屏）+ 5 帧稳定确认后才触发重连
+
+### 1. 做法
+- 方向判定只认帧的宽高比例：`orientationOf(w, h)` —— `w > h` 判横屏、`h > w` 判竖屏（正方形忽略），不再依赖任何旋转标记。
+- `installConfig` 收到新 config（SPS 校正后的尺寸）时，如果方向与当前画面相反，**不立即切换**：挂起候选方向、保留旧画面，之后每收到一个视频帧包（scrcpy 一包 = 一帧）计数一次；连续 **5 帧**（`ORIENT_STABLE_FRAMES = 5`）都是新方向才生效，调用 `reconnectForRotation()` 立即重连，按新方向重建播放器 / 初始化段 / 布局。
+- 期间如果 config 又切回原方向（旋转动画中途来回抖动），候选直接取消、什么都不做，旧连接继续用；被丢弃的几帧在下一个关键帧自然恢复。
+- 同方向内的分辨率 / 帧率变化仍走原有就地逻辑，不触发重连。
+
+### 2. 验证（Playwright + 无头 Chromium + JVM 服务端夹具）
+- 单次翻转：翻转后约 170 ms（30fps 夹具 = 5 帧 × 33 ms）才新建连接，WS 数 +2（视频 + 音频），随后状态栏尺寸、视频尺寸、画布填充率均按新方向正确，无回环。
+- 快速连续翻转（40 ms 内翻两次，第 5 帧前回到原方向）：不触发重连、方向保持不变，画面继续播放（MSE currentTime 正常前进 / 极速路径画布持续刷新）。
+- 取消后再单次翻转仍正常重连；MSE 与 WebCodecs 两条路径一致；旋转按钮、全屏、点击坐标映射（误差 < 0.001）、SPS 错配夹具回归全部通过，无 JS 报错。
 
 ## v4.18.1：检测到屏幕方向翻转 → 直接走一次干净重连
 
