@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.19.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.20.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.19.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.20.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.19.0（versionCode 54，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.20.0（versionCode 55，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.19.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.20.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,18 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.20.0：移除全部横竖屏检测/旋转代码，改为固定横屏满框呈现
+
+### 1. 做法
+- **删掉全部横竖屏相关代码**：旋转按钮（`btnRotate` / `rotateMode` / `viewAngle` / `displaySize`）、按画幅比例判方向（`orientationOf`）、5 帧稳定确认门控（`orientPending` / `ORIENT_STABLE_FRAMES`）、方向翻转重连（`reconnectForRotation`）、CSS 旋转画布呈现（`startMsePresentation` / `stopMsePresentation`）、90° 烘焙旋转（`drawPresented` 的旋转矩阵）、`displayToSource` 坐标逆变换全部移除。
+- **固定横屏满框**：页面固定挂 `layout-land`（底部工具条、导航键在画面下方），画框 `.stage` 始终占满页面剩余的全部横向区域（窗口模式＝顶栏下方到工具条上方；全屏＝整个视口减去底部 58px 导航键）。画面（`<video>` 用 `object-fit: fill`，canvas 由 CSS 100% 拉伸、位图用 `setTransform(bw/sw, 0, 0, bh/sh, 0, 0)` 直接拉伸绘制）**无比例判断地铺满画框**。
+- **不再因方向变化重连**：手机旋转导致源尺寸变化时，WebCodecs 路径沿用既有的就地重配（`applyConfig`），MSE 路径沿用播放器重建，页面保持连接、画框不变，新尺寸直接拉伸进同一个满框。
+- 触控映射简化为 表面元素 rect 内的归一化坐标（无旋转逆变换、无 contain 内容盒换算）；`enforcePresentation` 保留一个轻量自检：尺寸元数据或 canvas backing 与画框不一致时重设 backing 并重绘。
+
+### 2. 验证（Playwright + 无头 Chromium + JVM 服务端夹具）
+- MSE（兼容）与 WebCodecs（极速）双路径：加载、连续两次 `/__rotate_stream` 翻转（竖↔横）、进入/退出全屏、窗口改尺寸 1100×700——画框始终为横向且占满、`<video>` / canvas 盒子与画框逐像素一致、canvas 非黑像素覆盖整框、状态栏尺寸随源更新、WS 连接数不增加（不重连）、无 JS 报错。
+- 点击映射：上述每个状态下按画框比例点击（0.30,0.40 / 0.72,0.33 等），服务端收到的 `/api/tap` 归一化坐标与点击比例误差 < 0.02。
 
 ## v4.19.0：按画幅比例判方向（w>h 横屏 / h>w 竖屏）+ 5 帧稳定确认后才触发重连
 
