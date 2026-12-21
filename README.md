@@ -1,12 +1,12 @@
-# 局域网投屏（LanMirror）v4.20.0 · 真我 GT6 / ColorOS
+# 局域网投屏（LanMirror）v4.21.0 · 真我 GT6 / ColorOS
 
 **不再依赖 Shizuku。** 手机只装本 APK，电脑用现有浏览器打开局域网地址，即可实时查看并操控手机（含通知栏、控制中心、状态栏、导航栏）。
 
 > **Windows 用户建议优先使用原生轻客户端**：少一层浏览器解码/合成/标签页调度，延迟更低、长时间连接更稳定、UI 更简洁。浏览器仍保留，适合临时使用或非 Windows 设备。
 
-- 安装包：`dist/LanMirror-v4.20.0.apk`（约 4.9 MB，arm64-v8a）
+- 安装包：`dist/LanMirror-v4.21.0.apk`（约 4.9 MB，arm64-v8a）
 - 应用名：局域网投屏　包名：`com.xuyuan.lanmirror`
-- 版本：4.20.0（versionCode 55，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
+- 版本：4.21.0（versionCode 56，可直接覆盖安装 4.x / 3.x / 2.x / 1.x，签名相同）
 - 系统要求：Android 8.0+（API 26），targetSdk 34；针对真我 GT6（Android 14+ / ColorOS）优化
 - 签名：APK Signature Scheme v2 + v3；zipalign 通过
 - 权限：网络、Wi-Fi 状态、多播（mDNS 自动发现无线调试端口）、附近 Wi-Fi 设备（仅用于发现本机调试端口，不用于定位）、唤醒锁、前台服务（specialUse）、通知
@@ -14,7 +14,7 @@
 ## 仓库与发布
 
 - GitHub：<https://github.com/XuYuan2333/LanMirror>
-- 安装包与发布文件：GitHub Releases 的 `v4.20.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
+- 安装包与发布文件：GitHub Releases 的 `v4.21.0`（Android APK、Windows 客户端 v1.2.0 zip、源码包、完整发布包、校验值）
 - 源码目录：
   - `app/`：Android 端源码、资源、内置 `scrcpy-server` 与构建所需 jar
   - `client-windows/`：Windows 轻客户端 C# 源码（WinForms + SDL2 + FFmpeg）
@@ -37,6 +37,22 @@
 ```
 
 > 签名 keystore、密码、构建产物 `build/`、`dist/` 与第三方 Windows 运行时 DLL 均不提交到仓库。
+
+## v4.21.0：恢复自动横竖屏判断，按源比例自适应画框（无旋转、不重连）
+
+### 1. 做法
+- **自动判断方向**：`orientationOf(w, h)` 只看帧的宽高比——`w > h` 横屏、`h > w` 竖屏（正方形/未知忽略）；不再有旋转按钮，也不做任何 90° 旋转（不烘焙位图、不叠 CSS rotate 层），采集帧本身就是正立的，页面只决定画框形状。
+- **按源比例自适应画框**：`fitStageBox()` 在可用区域内按源宽高比取最大矩形写入 `.stage` 内联宽高（全屏扣 58px 导航条高，窗口模式扣导航键高度+8px），画面统一 `object-fit: contain` / canvas backing 取画框实际尺寸，保持比例、不再拉伸变形。
+  - 横屏源 → 宽画框 + 底部停靠工具条（`body.layout-land`）；
+  - 竖屏源 → 高画框 + 两侧悬浮按钮栏。
+- **稳定门控**：`ORIENT_STABLE_FRAMES = 3` 票——每个解码帧计 1 票，可信的 config / `loadedmetadata` 尺寸信号计 2 票，累计 3 票才提交方向，避免一次性 SPS/config 尺寸错配导致画框闪烁；MSE 路径仅触发一次 config/metadata 也能正常提交。
+- **方向翻转不重连**：沿用既有 WebCodecs 就地 `applyConfig` / MSE 播放器重建路径，`installConfig` 在 SPS 校正后统一走 `syncFromSource()` → `considerOrientation()` → `refreshPresentation()`（重排布局、画框、canvas backing、元信息、重绘末帧）。
+- 全屏居中沿用 flex 居中（`body.fs .stage-wrap` 居中 + `.stage` 相对定位），不再用绝对定位 + 50% 位移；`enforcePresentation` 增加画框比例与源比例偏差 > 8% 的自检修正；`resetVideoElement` 同步清空方向与待定票数。
+
+### 2. 验证（Playwright + 无头 Chromium + JVM 服务端夹具）
+- WebCodecs（极速）与 MSE（兼容）双路径：加载（540×1170 竖源）→ 竖画框 + 侧栏、无 `layout-land`；`/__rotate_stream` 翻为 1170×540 横源 → 横画框 + 底栏 `layout-land`；再翻回竖源 → 恢复；画框宽高比与源比例偏差 < 8%，`<video>` / canvas 盒子与画框逐像素一致，canvas 非黑像素覆盖整框，状态栏尺寸随源更新，WS 连接数不增加（不重连）。
+- 全屏：竖源居中（389×842 @ 900 高，扣 58px 导航条），全屏下翻转 → 1440×665 宽画框 + 底栏，退出全屏恢复；窗口缩放至 1100×700 后画框重新适配（1040×480）。
+- 点击映射：上述每个状态下按画框比例点击（0.30,0.40 / 0.72,0.33 / 0.25,0.20 / 0.5,0.5 等），服务端收到的 `/api/tap` 归一化坐标与点击比例误差 < 0.02；无 JS 报错。
 
 ## v4.20.0：移除全部横竖屏检测/旋转代码，改为固定横屏满框呈现
 

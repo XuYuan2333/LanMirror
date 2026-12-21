@@ -1153,25 +1153,17 @@
   }
   .stage:not(.has-frame) .canvas-wrap > #screenCanvas { width: 100%; height: 100%; transform: none; left: 0; top: 0; }
 
-  /* ===== v4.20.0 fixed landscape full-bleed stage =====
-     No orientation detection / rotation at all: the stage is always the
-     landscape area left over by the page, and the picture (<video> / canvas)
-     is stretched to fill it edge to edge. */
-  .stage-wrap { gap: 6px; }
-  .stage,
-  body.layout-land .stage,
-  body.layout-land .stage:not(.has-frame),
-  .stage:not(.has-frame) {
+  /* ===== v4.21.0 auto orientation, aspect-preserving stage =====
+     The stage box is JS-sized to the largest rect carrying the source frame's
+     aspect ratio that fits the available area. Landscape source → wide box +
+     bottom-docked toolbar; portrait source → tall box + side rails. The
+     picture keeps its aspect (contain); no 90° rotation is baked anywhere. */
+  .stage-wrap { gap: 8px; }
+  .stage {
     display: block;
-    flex: 1 1 auto;
-    align-self: stretch;
-    width: 100%;
-    height: auto;
-    min-height: 0;
-    max-width: none;
-    max-height: none;
+    flex: none;
     padding: 0;
-    border-radius: 14px;
+    border-radius: 16px;
     overflow: hidden;
     background: #02050b;
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
@@ -1179,10 +1171,7 @@
   .stage::before, .stage::after { display: none; }
   .stage > #screen,
   .stage > #screenVideo,
-  .stage > .canvas-wrap,
-  body.layout-land .stage > #screen,
-  body.layout-land .stage > #screenVideo,
-  body.layout-land .stage > .canvas-wrap {
+  .stage > .canvas-wrap {
     position: absolute;
     left: 0; top: 0;
     width: 100%; height: 100%;
@@ -1190,8 +1179,7 @@
     min-width: 0; min-height: 0;
     border-radius: 0;
   }
-  .stage > #screenVideo,
-  body.fs .stage > #screenVideo { object-fit: fill; }
+  .stage > #screenVideo { object-fit: contain; }
   .stage > .canvas-wrap { display: none; background: #02050b; }
   .stage.wc-mode > .canvas-wrap { display: block; }
   #stage .canvas-wrap > #screenCanvas,
@@ -1205,10 +1193,18 @@
     transition: none;
   }
   .stage > .overlay, .stage > .ripple-layer { inset: 0; border-radius: 0; }
-  body.fs .stage { inset: 0 0 58px 0; border-radius: 0; box-shadow: none; }
+  body.fs .stage-wrap { justify-content: center; align-items: center; }
+  body.fs .stage {
+    position: relative;
+    transform: none;
+    inset: auto;
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
 </style>
 </head>
-<body data-cursor="dot" class="layout-land">
+<body data-cursor="dot">
 <div class="app" id="app">
 
   <header class="topbar">
@@ -1430,7 +1426,6 @@
   var screenEl = $('screen');
   var videoEl = $('screenVideo');
   var canvasEl = $('screenCanvas');
-  var canvasWrapEl = $('canvasWrap');
   var canvasCtx = null;
   var decodedW = 0, decodedH = 0;
   var wcFailed = {};
@@ -1521,6 +1516,7 @@
     transport: 'mjpeg',
     mjpegActive: false,
     wcActive: false,
+    orient: '',
     kb: true,
     audioRoute: 'both',
     screenOff: false,
@@ -2413,13 +2409,17 @@ function markLive() {
     state.wcActive = false;
     state.decodeLabel = '';
     state.recvToDrawMs = 0;
+    state.orient = '';
     decodedW = 0;
     decodedH = 0;
+    clearOrientationPending();
     canvasDrawKey = '';
     canvasPaintedKey = '';
     canvasCompositeMode = '';
     hevcNv12Fix = false;
     hevcWarmupFrames = 0;
+    stageEl.style.width = '';
+    stageEl.style.height = '';
     if (canvasCtx) {
       try {
         canvasCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -3299,13 +3299,47 @@ function markLive() {
     if (ab) ab.classList.toggle('on', state.audioRoute !== 'both');
   }
   // ------------------------------------------------------------------
-  // Presentation (v4.20.0): fixed landscape, full-bleed
   // ------------------------------------------------------------------
-  // No orientation detection, no rotation, no rotate mode: the stage is
-  // always the landscape area left over by the page and the picture is
-  // stretched to fill it edge to edge (see the CSS block at the end of
-  // <style>). The only state carried here is the decoded source size, used
-  // for the meta chip and for informational reporting.
+  // Presentation (v4.21.0): auto orientation, aspect-preserving stage
+  // ------------------------------------------------------------------
+  // The phone frame arrives already upright in its own orientation: tall for
+  // portrait, wide for landscape. The page only detects that orientation from
+  // the decoded frame's width/height and resizes the stage box to the largest
+  // rect keeping the source aspect that fits the available area. No 90°
+  // rotation, no CSS transform, no reconnect on a flip.
+  //   w > h  → 'land' (wide box, bottom-docked toolbar)
+  //   h > w  → 'port' (tall box, side rails)
+  function orientationOf(w, h) {
+    if (!(w > 16 && h > 16) || w === h) return '';
+    return w > h ? 'land' : 'port';
+  }
+  // A flip only commits after this many consecutive frames/configs agree, so
+  // a one-shot swapped SPS/config dims race doesn't flicker the layout.
+  var ORIENT_STABLE_FRAMES = 3;
+  var orientPending = '';
+  var orientPendingFrames = 0;
+  function clearOrientationPending() {
+    orientPending = '';
+    orientPendingFrames = 0;
+  }
+  // Feed a measured frame/config size into the orientation gate. A decoded
+  // frame counts 1 vote; a trusted config/metadata signal counts 2 votes, so
+  // the MSE path (which only fires once per signal) still commits, while a
+  // single one-shot swapped SPS/config race cannot flip the layout.
+  function considerOrientation(w, h, weight) {
+    var cand = orientationOf(w, h);
+    if (!cand) return;
+    if (cand === state.orient) {
+      clearOrientationPending();
+      return;
+    }
+    if (orientPending !== cand) { orientPending = cand; orientPendingFrames = 0; }
+    orientPendingFrames += (weight || 1);
+    if (orientPendingFrames >= ORIENT_STABLE_FRAMES) {
+      state.orient = cand;
+      clearOrientationPending();
+    }
+  }
   function applyDisplayDims() {
     if (!state.live || decodedW <= 0 || decodedH <= 0) return false;
     var changed = state.width !== decodedW || state.height !== decodedH;
@@ -3314,13 +3348,14 @@ function markLive() {
     return changed;
   }
   // Single entry point for "the source frame size is now known / changed":
-  // records the size and reconciles layout, meta, canvas mode and repaint
-  // in one pass.
-  function syncFromSource(w, h) {
+  // records the size, runs the orientation stability gate, then reconciles
+  // layout, meta, canvas mode and repaint in one pass.
+  function syncFromSource(w, h, weight) {
     if (w > 0 && h > 0) {
       decodedW = w;
       decodedH = h;
     }
+    considerOrientation(w, h, weight);
     refreshPresentation();
   }
   var canvasDrawKey = '';
@@ -3334,10 +3369,6 @@ function markLive() {
     lastCanvasWcMode = want;
     stage.classList.toggle('wc-mode', want);
   }
-  // Canvas backing store = the stage's on-screen box (CSS px × capped DPR),
-  // capped at ~1.3 MP. CSS stretches the canvas element to 100% of the stage
-  // and drawPresented stretches the frame to the same box (no aspect kept),
-  // so the picture and the tap mapping always agree.
   var canvasPaintedKey = '';
   function targetCanvasBacking(w, h) {
     var dpr = window.devicePixelRatio || 1;
@@ -3352,6 +3383,31 @@ function markLive() {
       bh = Math.max(2, Math.round(bh * k));
     }
     return [bw, bh];
+  }
+  // Largest rect with the source aspect that fits the available area; the
+  // stage box is sized to it. Available space = the wrap (minus the fixed
+  // phone nav in windowed mode; minus the 58px fixed nav strip in fullscreen).
+  function fitStageBox() {
+    if (!state.live || decodedW <= 0 || decodedH <= 0) return;
+    if (!stage.classList.contains('has-frame')) return;
+    var wrap = stageEl.parentElement;
+    var wr = wrap ? wrap.getBoundingClientRect() : stageEl.getBoundingClientRect();
+    var availW = wr.width;
+    var availH = wr.height;
+    if (document.body.classList.contains('fs')) {
+      availH = availH - 58;
+    } else if (phoneNavEl) {
+      var nr = phoneNavEl.getBoundingClientRect();
+      if (nr.height > 0) availH = availH - nr.height - 8;
+    }
+    if (!(availW >= 4) || !(availH >= 4)) return;
+    var ar = decodedW / decodedH;
+    var bw = availW, bh = availW / ar;
+    if (bh > availH) { bh = availH; bw = availH * ar; }
+    bw = Math.max(4, Math.min(availW, bw));
+    bh = Math.max(4, Math.min(availH, bh));
+    stageEl.style.width = Math.round(bw) + 'px';
+    stageEl.style.height = Math.round(bh) + 'px';
   }
   function fitCanvasToStage() {
     if (!state.live || !stage.classList.contains('has-frame')) return 0;
@@ -3375,6 +3431,7 @@ function markLive() {
     if (!source || sw <= 0 || sh <= 0) return;
     decodedW = sw;
     decodedH = sh;
+    considerOrientation(sw, sh);
     if (!canvasCtx) {
       canvasCtx = canvasEl.getContext('2d', { alpha: false, desynchronized: true });
       if (canvasCtx) {
@@ -3385,6 +3442,7 @@ function markLive() {
     if (!canvasCtx) return;
     var layoutChanged = applyDisplayDims();
     syncLayout();
+    fitStageBox();
     fitCanvasToStage();
     var bw = canvasEl.width, bh = canvasEl.height;
     if (!(bw > 1) || !(bh > 1)) return;
@@ -3401,14 +3459,10 @@ function markLive() {
       canvasCompositeMode = wantComp;
     }
     var paintKey = key + '|' + wantComp;
-    // forceDraw=true for freshly decoded frames; false for idempotent redraws
-    // (ResizeObserver noise), which skip the drawImage when nothing changed.
     if (forceDraw || transformChanged || compChanged || paintKey !== canvasPaintedKey) {
       canvasCtx.drawImage(source, 0, 0, sw, sh);
       canvasPaintedKey = paintKey;
       if (hevcNv12Fix && hevcWarmupFrames > 0) {
-        // Windows Chrome hardware HEVC (NV12) can ghost in D3D11 compositing;
-        // warm up with a tiny sync readback for the first frames only.
         hevcWarmupFrames--;
         try { canvasCtx.getImageData(0, 0, 1, 1); } catch (err) {}
       }
@@ -3423,6 +3477,7 @@ function markLive() {
     }
     applyDisplayDims();
     syncLayout();
+    fitStageBox();
     updateMeta();
     syncCanvasVisibility();
     if (state.wcActive && state.wcPlayer && state.wcPlayer.redrawLast) {
@@ -3438,13 +3493,16 @@ function markLive() {
     // status packets may still carry the previous size for one polling cycle.
     applyDisplayDims();
     var fs = document.body.classList.contains('fs');
-    var sig = (state.live ? 1 : 0) + '|' + state.width + '|' + state.height + '|' + (fs ? 1 : 0);
+    var land = state.live && state.orient === 'land';
+    var sig = (state.live ? 1 : 0) + '|' + state.width + '|' + state.height + '|' + state.orient + '|' + (fs ? 1 : 0);
     if (sig === lastLayoutSig) return;
     lastLayoutSig = sig;
-    document.body.classList.add('layout-land');
+    document.body.classList.toggle('layout-land', land);
+    fitStageBox();
     positionRails();
     if (!layoutRaf) layoutRaf = requestAnimationFrame(function () {
       layoutRaf = 0;
+      fitStageBox();
       positionRails();
     });
   }
@@ -3518,9 +3576,12 @@ function markLive() {
     if (!stage.classList.contains('has-frame')) return;
     var drift = state.width !== decodedW || state.height !== decodedH
       || lastCanvasWcMode !== !!state.wcActive;
-    if (!drift && state.wcActive) {
-      var sr = stageEl.getBoundingClientRect();
-      if (sr.width >= 4 && sr.height >= 4) {
+    var sr = stageEl.getBoundingClientRect();
+    if (sr.width >= 4 && sr.height >= 4) {
+      var ar = decodedW / decodedH;
+      var boxAr = sr.width / sr.height;
+      if (Math.abs(boxAr - ar) / ar > 0.08) drift = true;
+      if (state.wcActive) {
         var t = targetCanvasBacking(sr.width, sr.height);
         if (canvasEl.width !== t[0] || canvasEl.height !== t[1]) drift = true;
       }
@@ -4268,6 +4329,7 @@ function markLive() {
         }
       } catch (errDims) {}
       var sig = [msg.codec || codec, msg.width, msg.height, msg.csd0 || '', msg.csd1 || ''].join('|');
+      if (msg.width > 0 && msg.height > 0) syncFromSource(msg.width, msg.height, 2);
       if (player && sig === player.sig) {
         if (msg.fps && player.muxer) player.muxer.fps = msg.fps;
         return;
@@ -5032,7 +5094,7 @@ function markLive() {
     // phone frame never sits in the old orientation while the new one spins up.
     if (msePlayer && !msePlayer.wc && !msePlayer.closed && state.live
         && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-      try { syncFromSource(videoEl.videoWidth, videoEl.videoHeight); } catch (errMeta) {}
+      try { syncFromSource(videoEl.videoWidth, videoEl.videoHeight, 2); } catch (errMeta) {}
     }
   });
   videoEl.addEventListener('error', function () {
